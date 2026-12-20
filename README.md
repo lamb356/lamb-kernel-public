@@ -73,8 +73,8 @@ Keep sibling `lamb-worker-v2-{4.32.2,4.34.0,4.35.0}` next to `lamb-daemon-v2` (b
 
 ## Measured Performance (i9-9900K, 8C/16T, Linux)
 
-- **20-module real Lean suite (7.6k decls, `batch --jobs 8`):** ~`26–30 ms` (**~73×** vs cold Lean `4.34.0`, **~17×** vs `leap-kernel` 4t).
-- **26-module large proof suite (35.2k decls, `batch --jobs 8`):** ~`422–439 ms` (**~42×** vs cold Lean `4.34.0`, **~10×** vs `leap-kernel` 4t; ~`170–173 ms` with warm `--cache-dir`).
+- **20-module real Lean suite (7.6k decls, `batch --jobs 8`):** ~`26–30 ms` (**~73×** vs cold Lean `4.34.0`).
+- **26-module large proof suite (35.2k decls, `batch --jobs 8`):** ~`422–439 ms` (**~42×** vs cold Lean `4.34.0`; ~`170–173 ms` with warm `--cache-dir`).
 - **Incremental daemon (54 edits × 3 Lean versions):** **~123×** plain (`9/9` version×project cells ≥100×), **~116×** with `--kernel` (`0` disagreements).
 
 ## Building the Lean Proofs
