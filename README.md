@@ -73,9 +73,11 @@ Keep sibling `lamb-worker-v2-{4.32.2,4.34.0,4.35.0}` next to `lamb-daemon-v2` (b
 
 ## Measured Performance (i9-9900K, 8C/16T, Linux)
 
-- **20-module real Lean suite (7.6k decls, `batch --jobs 8`):** ~`26–30 ms` (**~73×** vs cold Lean `4.34.0`).
-- **26-module large proof suite (35.2k decls, `batch --jobs 8`):** ~`422–439 ms` (**~42×** vs cold Lean `4.34.0`; ~`170–173 ms` with warm `--cache-dir`).
-- **Incremental daemon (54 edits × 3 Lean versions):** **~123×** plain (`9/9` version×project cells ≥100×), **~116×** with `--kernel` (`0` disagreements).
+- **20-module real Lean suite (`7.6k` decls, `batch --jobs 8`):** ~`26–30 ms` (**~73×** vs cold Lean `4.34.0`, **~17×** vs [`zksecurity/leap`](https://github.com/zksecurity/leap) 4t, **~18.5×** vs 1t).
+- **26-module `rust-soundness` Lean suite (`35.2k` decls, `batch --jobs 8`):** ~`422–439 ms` (**~42×** vs cold Lean `4.34.0`, **~10.4×** vs `zksecurity/leap` 4t, **~20.4×** vs 1t; ~`170–173 ms` with warm `--cache-dir`).
+- **Incremental daemon (54 edits across 3 Lean projects × 3 Lean versions):** **~123×** plain (`9/9` version×project cells ≥100×), **~116×** with `--kernel` (`0` disagreements).
+
+*(Measured in 2× cold `H1==H2` runs on Linux with page cache warm and host load `4.7–7.7`; comparisons are speed-only — `zksecurity/leap` extracts its Rust kernel via Charon/Aeneas, while `lamb-kernel-v2` proves abstract + packed layout invariants in `lean_v2/` plus differential parity.)*
 
 ## Building the Lean Proofs
 
