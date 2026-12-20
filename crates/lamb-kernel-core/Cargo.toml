@@ -1,0 +1,13 @@
+[package]
+name = "lamb-kernel-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "no_std, forbid(unsafe_code), zero-alloc, zero-recursion flat-arena Lean 4 kernel core"
+
+[features]
+default = ["fmt", "ir-tools"]
+fmt = []
+ir-tools = []
+
+[dependencies]

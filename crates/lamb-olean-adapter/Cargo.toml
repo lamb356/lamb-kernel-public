@@ -1,0 +1,9 @@
+[package]
+name = "lamb-olean-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Untrusted read-only mmap .olean adapter (v4.32.2, v4.34.0, v4.35.0) emitting canonical lamb_lean_ir_v1"
+
+[dependencies]
+lamb-kernel-core = { path = "../lamb-kernel-core" }

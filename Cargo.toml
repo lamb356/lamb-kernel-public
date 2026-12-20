@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lamb-kernel-core",
+    "crates/lamb-olean-adapter",
+    "crates/lamb-kernel-cli",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

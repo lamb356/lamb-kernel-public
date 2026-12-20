@@ -1,0 +1,19 @@
+[package]
+name = "lamb-olean-fast"
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Direct mapped Lean module checks and safe, resident declaration replay"
+
+[workspace]
+
+[dependencies]
+lamb-kernel-fast = { path = "../lamb-kernel-fast", features = ["typed"] }
+lamb-kernel-core = { path = "../lamb-kernel-core", features = ["ir-tools"] }
+lamb-olean-adapter = { path = "../lamb-olean-adapter" }
+ring = { version = "0.17", default-features = false }
+
+[features]
+# No CLI operation enables the alternative prelude. Only the explicitly
+# requested, version-pinned daemon policy can call its dedicated entry point.
+daemon-compat-435 = []

@@ -1,0 +1,21 @@
+[package]
+name = "lamb-kernel-fast"
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Safe host checker for validated Lean IR"
+
+[workspace]
+
+[dependencies]
+lamb-kernel-core = { path = "../lamb-kernel-core" }
+
+lamb-olean-adapter = { path = "../lamb-olean-adapter", optional = true }
+
+[features]
+typed = ["dep:lamb-olean-adapter", "lamb-kernel-core/ir-tools"]
+trace = []
+
+[profile.release]
+codegen-units = 1
+panic = "abort"

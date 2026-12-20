@@ -1,0 +1,27 @@
+[package]
+name = "lamb-daemon-fast"
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Incremental Lean worker and resident checked declaration replay"
+
+[workspace]
+
+[[bin]]
+name = "lamb-daemon-v2"
+path = "src/main.rs"
+
+[dependencies]
+lamb-kernel-core = { path = "../lamb-kernel-core" }
+lamb-olean-fast = { path = "../lamb-olean-fast", features = ["daemon-compat-435"] }
+lamb-olean-adapter = { path = "../lamb-olean-adapter" }
+
+[target.'cfg(target_os="linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test v1.0 workspace (core, olean-adapter, cli)
+        run: cargo test --locked --workspace -- --test-threads=2
+      - name: Test lamb-kernel-fast
+        run: cargo test --locked --manifest-path crates/lamb-kernel-fast/Cargo.toml
+      - name: Test lamb-kernel-host
+        run: cargo test --locked --manifest-path crates/lamb-kernel-host/Cargo.toml
+      - name: Test lamb-olean-fast
+        run: cargo test --locked --manifest-path crates/lamb-olean-fast/Cargo.toml
+      - name: Test lamb-daemon-fast
+        run: cargo test --locked --manifest-path crates/lamb-daemon-fast/Cargo.toml
+      - name: Test lamb-daemon
+        run: cargo test --locked --manifest-path crates/lamb-daemon/Cargo.toml
+      - name: Test lamb-kernel-abi
+        run: cargo test --locked --manifest-path crates/lamb-kernel-abi/Cargo.toml
+      - name: Build release lamb-kernel-v2 and smoke-test examples
+        run: |
+          cargo build --locked --release --manifest-path crates/lamb-kernel-host/Cargo.toml --bin lamb-kernel-v2
+          bin=crates/lamb-kernel-host/target/release/lamb-kernel-v2
+          "$bin" selftest
+          "$bin" check examples/green_let_zeta_dep.lkir
+          set +e
+          "$bin" check examples/red_env_dup_const.lkir > /tmp/red.json
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          python3 -c 'import json; d=json.load(open("/tmp/red.json")); assert not d["accepted"] and d["error_kind"]=="already_declared", d'
+          "$bin" check --compat lean4 examples/green_let_zeta_dep.lkir
+
+  lean-v2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan and Lean v4.34.0
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Verify lean_v2 import firewall & hygiene
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          for p in sorted(pathlib.Path("lean_v2/LambKernelV2").rglob("*.lean")):
+              text = p.read_text()
+              # Strip Lean block comments and line comments before scanning.
+              no_block = re.sub(r"/-.*?-/", "", text, flags=re.S)
+              lines = [re.sub(r"--.*$", "", ln) for ln in no_block.splitlines()]
+              clean = "\n".join(lines)
+              if "Specs" in p.parts and re.search(r"\bimport\s+LambKernelV2\.Proofs\b", clean):
+                  raise SystemExit(f"Firewall violation in {p}")
+              m = re.search(r"\b(sorry|admit|native_decide|Lean\.trustCompiler)\b", clean)
+              if m:
+                  raise SystemExit(f"Disallowed token '{m.group(0)}' in {p}")
+          print("lean_v2 firewall & hygiene OK")
+          PY
+      - name: Build LambKernelV2 and lamb_v2_ref
+        working-directory: lean_v2
+        run: lake build LambKernelV2 lamb_v2_ref
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax-check shell scripts and lamb-check
+        run: |
+          bash -n scripts/install_v2.sh scripts/build_pgo.sh scripts/build_worker.sh
+          python3 -m py_compile scripts/lamb-check

@@ -1,0 +1,26 @@
+[package]
+name = "lamb-kernel-host"
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Safe parallel Lean kernel host for validated LKIR"
+
+[workspace]
+
+[[bin]]
+name = "lamb-kernel-v2"
+path = "src/main.rs"
+
+[dependencies]
+lamb-kernel-core = { path = "../lamb-kernel-core" }
+lamb-kernel-fast = { path = "../lamb-kernel-fast" }
+lamb-olean-fast = { path = "../lamb-olean-fast" }
+lamb-olean-adapter = { path = "../lamb-olean-adapter" }
+ring = { version = "0.17", default-features = false }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

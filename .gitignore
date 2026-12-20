@@ -1,0 +1,16 @@
+/target
+crates/*/target
+/lean/.lake
+/lean_v2/.lake
+/x86_verify/.lake
+lean/lake-manifest.json
+lean_v2/lake-manifest.json
+x86_verify/lake-manifest.json
+*.o
+*.a
+*.so
+*.pyc
+*.profraw
+*.profdata
+__pycache__/
+.lamb/

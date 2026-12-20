@@ -1,0 +1,14 @@
+[package]
+name = "lamb-kernel-cli"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Thin std CLI (lamb-kernel) wrapping lamb-kernel-core and lamb-olean-adapter"
+
+[[bin]]
+name = "lamb-kernel"
+path = "src/main.rs"
+
+[dependencies]
+lamb-kernel-core = { path = "../lamb-kernel-core" }
+lamb-olean-adapter = { path = "../lamb-olean-adapter" }

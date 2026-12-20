@@ -1,0 +1,21 @@
+[package]
+name = "lamb-kernel-abi"
+version = "0.3.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Freestanding C boundary of the scalar lamb-kernel checker"
+
+# Isolate the release target from the CLI's fmt and ir-tools features.
+[workspace]
+
+[dependencies]
+lamb-kernel-core = { path = "../lamb-kernel-core", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+codegen-units = 1
+
+# Optional test cfg for running an external LKIR bundle under Miri.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(lamb_abi_zoo)'] }

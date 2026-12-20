@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""lamb-check: thin Lake-style wrapper around lamb-kernel-v2 (stdlib-only)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SUPPORTED_LEAN_RANGE = ((4, 32), (4, 35))
+
+
+def find_project_root(start: Path) -> Path | None:
+    cur = start.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for candidate in (cur, *cur.parents):
+        if any(
+            (candidate / marker).is_file()
+            for marker in ("lakefile.toml", "lakefile.lean", "lean-toolchain")
+        ):
+            return candidate
+    return None
+
+
+def parse_lean_version(text: str) -> tuple[int, int, str] | None:
+    m = re.search(r"v?(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if not m:
+        return None
+    major, minor = int(m.group(1)), int(m.group(2))
+    patch = m.group(3)
+    ver = f"{major}.{minor}.{patch}" if patch is not None else f"{major}.{minor}"
+    return (major, minor, ver)
+
+
+def detect_lean(project_root: Path | None) -> tuple[str | None, str | None, bool]:
+    """Return (lean_version, sysroot, version_supported)."""
+    version_text = None
+    if project_root is not None:
+        tc = project_root / "lean-toolchain"
+        if tc.is_file():
+            version_text = tc.read_text(encoding="utf-8", errors="replace").strip()
+
+    cwd = str(project_root) if project_root is not None else None
+    lean_exe = shutil.which("lean")
+    if version_text is None and lean_exe:
+        p = subprocess.run(
+            [lean_exe, "--version"], cwd=cwd, capture_output=True, text=True
+        )
+        if p.returncode == 0:
+            version_text = p.stdout.strip()
+
+    parsed = parse_lean_version(version_text or "")
+    lean_ver = parsed[2] if parsed else None
+    supported = False
+    if parsed is not None:
+        mm = (parsed[0], parsed[1])
+        supported = SUPPORTED_LEAN_RANGE[0] <= mm <= SUPPORTED_LEAN_RANGE[1]
+
+    sysroot = None
+    if lean_exe:
+        p = subprocess.run(
+            [lean_exe, "--print-prefix"], cwd=cwd, capture_output=True, text=True
+        )
+        if p.returncode == 0:
+            sr = p.stdout.strip()
+            if sr and Path(sr).is_dir():
+                sysroot = sr
+    return lean_ver, sysroot, supported
+
+
+def detect_search_paths(project_root: Path | None, sysroot: str | None) -> list[str]:
+    paths: list[str] = []
+    if project_root is not None:
+        lib = project_root / ".lake" / "build" / "lib" / "lean"
+        if lib.is_dir():
+            paths.append(str(lib))
+        pkgs = project_root / ".lake" / "packages"
+        if pkgs.is_dir():
+            for pkg in sorted(pkgs.iterdir()):
+                plib = pkg / ".lake" / "build" / "lib" / "lean"
+                if plib.is_dir():
+                    paths.append(str(plib))
+    if sysroot is not None:
+        slib = Path(sysroot) / "lib" / "lean"
+        if slib.is_dir():
+            paths.append(str(slib))
+    return paths
+
+
+def detect_kernel(explicit: str | None) -> str | None:
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    env_bin = os.environ.get("LAMB_KERNEL")
+    if env_bin:
+        candidates.append(env_bin)
+    script_dir = Path(__file__).resolve().parent
+    candidates.extend(
+        [
+            str(script_dir / "lamb-kernel-v2-pgo"),
+            str(script_dir / "lamb-kernel-v2"),
+            str(script_dir.parent / "bin" / "lamb-kernel-v2-pgo"),
+            str(script_dir.parent / "bin" / "lamb-kernel-v2"),
+            str(script_dir.parent / "crates" / "lamb-kernel-host" / "target" / "release" / "lamb-kernel-v2"),
+            str(script_dir.parent / "target" / "release" / "lamb-kernel-v2-pgo"),
+            str(script_dir.parent / "target" / "release" / "lamb-kernel-v2"),
+            "/dev/shm/lamb-kernel-target/release/lamb-kernel-v2-pgo",
+            "/dev/shm/lamb-kernel-target/release/lamb-kernel-v4-pgo",
+            "/dev/shm/lamb-kernel-target/release/lamb-kernel-v2",
+        ]
+    )
+    for name in ("lamb-kernel-v2-pgo", "lamb-kernel-v2", "lamb-kernel"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def parse_src_dir(project_root: Path) -> Path:
+    lf_toml = project_root / "lakefile.toml"
+    if lf_toml.is_file():
+        text = lf_toml.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'^\s*srcDir\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
+        if m:
+            return (project_root / m.group(1)).resolve()
+    return project_root.resolve()
+
+
+def lean_file_to_module(path: Path, project_root: Path | None) -> str:
+    resolved = path.resolve()
+    if project_root is not None:
+        src_dir = parse_src_dir(project_root)
+        try:
+            rel = resolved.relative_to(src_dir)
+            return ".".join(rel.with_suffix("").parts)
+        except ValueError:
+            pass
+        try:
+            rel = resolved.relative_to(project_root.resolve())
+            return ".".join(rel.with_suffix("").parts)
+        except ValueError:
+            pass
+    return resolved.stem
+
+
+def discover_all_modules(project_root: Path) -> list[str]:
+    lib = project_root / ".lake" / "build" / "lib" / "lean"
+    modules: list[str] = []
+    if lib.is_dir():
+        for olean in sorted(lib.rglob("*.olean")):
+            rel = olean.relative_to(lib).with_suffix("")
+            modules.append(".".join(rel.parts))
+    return modules
+
+
+def run_kernel(cmd: list[str]) -> tuple[int, dict[str, Any] | None, str, float]:
+    t0 = time.perf_counter()
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    parsed = None
+    line = p.stdout.strip().splitlines()
+    if line:
+        try:
+            parsed = json.loads(line[-1])
+        except json.JSONDecodeError:
+            parsed = None
+    return p.returncode, parsed, p.stderr.strip(), elapsed_ms
+
+
+def build_common_flags(args: argparse.Namespace, allow_cache: bool, allow_no_hash: bool) -> list[str]:
+    flags: list[str] = []
+    if args.jobs:
+        flags.extend(["--jobs", str(args.jobs)])
+    if args.arena_words is not None:
+        flags.extend(["--arena-words", str(args.arena_words)])
+    if args.memo_pow2 is not None:
+        flags.extend(["--memo-pow2", str(args.memo_pow2)])
+    if args.compat and args.compat != "v1":
+        flags.extend(["--compat", args.compat])
+    if allow_cache and args.cache_dir:
+        flags.extend(["--cache-dir", args.cache_dir])
+    if allow_no_hash and args.no_hash:
+        flags.append("--no-hash")
+    return flags
+
+
+def format_human_row(entry: dict[str, Any]) -> str:
+    status = "PASS" if entry["accepted"] else "FAIL"
+    name = entry["target"]
+    ms = entry["elapsed_ms"]
+    decls = entry.get("decls_checked", 0)
+    axioms = entry.get("used_axioms")
+    if isinstance(axioms, list):
+        if not axioms:
+            ax_text = "-"
+        elif len(axioms) <= 5:
+            ax_text = ",".join(axioms)
+        else:
+            ax_text = f"{len(axioms)} ({','.join(axioms[:3])},...)"
+    else:
+        ax_cnt = entry.get("used_axioms_count", 0)
+        ax_text = str(ax_cnt)
+    sorry_tag = " [WARNING: sorryAx]" if entry.get("has_sorry_ax") else ""
+    err_tag = ""
+    if not entry["accepted"] and entry.get("error_kind"):
+        err_tag = f" err={entry['error_kind']}"
+        if entry.get("first_error_decl"):
+            err_tag += f"@{entry['first_error_decl']}"
+    return f"{status:4s} {name:40s} {ms:7.2f}ms  decls={decls:<6} axioms={ax_text}{sorry_tag}{err_tag}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="lamb-check",
+        description="Check Lean modules (.olean) or LKIR files using lamb-kernel-v2.",
+    )
+    ap.add_argument("targets", nargs="*", help="Module names, .lean paths, or .lkir/.json paths")
+    ap.add_argument("--all", action="store_true", help="Check all compiled .olean modules in project")
+    ap.add_argument("--kernel", help="Path to lamb-kernel-v2 executable")
+    ap.add_argument("--project", help="Explicit Lean project root directory")
+    ap.add_argument("--search-path", action="append", default=[], help="Extra .olean search path(s)")
+    ap.add_argument("--sysroot", help="Explicit Lean sysroot directory")
+    ap.add_argument("--mode", choices=("slice", "full"), default="slice")
+    ap.add_argument("--jobs", choices=("1", "4", "8", "12", "16", "auto"), default="auto")
+    ap.add_argument("--arena-words", type=int)
+    ap.add_argument("--memo-pow2", type=int)
+    ap.add_argument("--compat", choices=("v1", "lean4"), default="v1")
+    ap.add_argument("--cache-dir", help="Optional content-addressed cache directory")
+    ap.add_argument("--dedup", action="store_true", help="Enable cross-file dedup for batched IR files")
+    ap.add_argument("--no-hash", action="store_true", help="Skip SHA-256 digest reporting on IR checks")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
+    args = ap.parse_args(argv)
+
+    if not args.targets and not args.all:
+        ap.error("provide at least one module/file target or --all")
+
+    kernel = detect_kernel(args.kernel)
+    if not kernel:
+        msg = "lamb-kernel binary not found (set --kernel or $LAMB_KERNEL)"
+        if args.json:
+            print(json.dumps({"schema": "lamb_check_v1", "ok": False, "error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 2
+
+    start_dir = Path(args.project) if args.project else Path.cwd()
+    if not args.project and args.targets:
+        first_p = Path(args.targets[0])
+        if first_p.exists():
+            start_dir = first_p
+    project_root = Path(args.project).resolve() if args.project else find_project_root(start_dir)
+    lean_ver, detected_sysroot, lean_supported = detect_lean(project_root)
+    sysroot = args.sysroot or detected_sysroot
+    if args.sysroot:
+        sr_parsed = parse_lean_version(Path(args.sysroot).name)
+        if sr_parsed is not None:
+            lean_ver = sr_parsed[2]
+            lean_supported = SUPPORTED_LEAN_RANGE[0] <= (sr_parsed[0], sr_parsed[1]) <= SUPPORTED_LEAN_RANGE[1]
+    search_paths = list(args.search_path) + detect_search_paths(project_root, sysroot)
+    # Deduplicate preserving order
+    seen_sp: set[str] = set()
+    uniq_sp = []
+    for sp in search_paths:
+        if sp not in seen_sp:
+            seen_sp.add(sp)
+            uniq_sp.append(sp)
+
+    ir_targets: list[str] = []
+    mod_targets: list[str] = []
+
+    if args.all:
+        if project_root is None:
+            msg = "--all requires a Lean project (lakefile.toml / lakefile.lean / lean-toolchain)"
+            if args.json:
+                print(json.dumps({"schema": "lamb_check_v1", "ok": False, "error": msg}))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 2
+        mod_targets.extend(discover_all_modules(project_root))
+
+    for t in args.targets:
+        p = Path(t)
+        if p.suffix in (".lkir", ".json"):
+            ir_targets.append(str(p))
+        elif p.suffix == ".lean":
+            root = find_project_root(p) if project_root is None else project_root
+            mod_targets.append(lean_file_to_module(p, root))
+        else:
+            mod_targets.append(t)
+
+    results: list[dict[str, Any]] = []
+    worst_rc = 0
+
+    if len(ir_targets) == 1 and not args.dedup:
+        cmd = [kernel, "check", ir_targets[0]] + build_common_flags(args, True, True)
+        rc, doc, stderr, ms = run_kernel(cmd)
+        worst_rc = max(worst_rc, rc)
+        doc = doc or {}
+        results.append(
+            {
+                "kind": "ir",
+                "target": ir_targets[0],
+                "accepted": bool(doc.get("accepted", False)) and rc == 0,
+                "exit_code": rc,
+                "elapsed_ms": round(ms, 3),
+                "decls_checked": doc.get("decls_checked", 0),
+                "exprs_visited": doc.get("exprs_visited", 0),
+                "used_axioms": doc.get("used_axioms", []),
+                "has_sorry_ax": bool(doc.get("has_sorry_ax", False)),
+                "error_kind": doc.get("error_kind"),
+                "first_error_decl": doc.get("first_error_decl"),
+                "ir_sha256": doc.get("ir_sha256"),
+                "stderr": stderr or None,
+            }
+        )
+    elif len(ir_targets) >= 1:
+        cmd = [kernel, "batch"] + build_common_flags(args, True, True)
+        if args.dedup:
+            cmd.append("--dedup")
+        cmd.extend(ir_targets)
+        rc, doc, stderr, ms = run_kernel(cmd)
+        worst_rc = max(worst_rc, rc)
+        files = (doc or {}).get("files", [])
+        if files:
+            per_ms = ms / max(len(files), 1)
+            for f in files:
+                results.append(
+                    {
+                        "kind": "ir",
+                        "target": f.get("path", ""),
+                        "accepted": bool(f.get("accepted", False)),
+                        "exit_code": 0 if f.get("accepted", False) else (rc or 1),
+                        "elapsed_ms": round(per_ms, 3),
+                        "decls_checked": f.get("decls_checked", 0),
+                        "exprs_visited": f.get("exprs_visited", 0),
+                        "used_axioms_count": f.get("used_axioms_count", 0),
+                        "has_sorry_ax": bool(f.get("has_sorry_ax", False)),
+                        "error_kind": f.get("error_kind"),
+                        "ir_sha256": f.get("ir_sha256"),
+                        "stderr": stderr or None,
+                    }
+                )
+        else:
+            results.append(
+                {
+                    "kind": "ir_batch",
+                    "target": ",".join(ir_targets),
+                    "accepted": False,
+                    "exit_code": rc,
+                    "elapsed_ms": round(ms, 3),
+                    "decls_checked": 0,
+                    "has_sorry_ax": False,
+                    "error_kind": (doc or {}).get("error_kind", "cli_error"),
+                    "stderr": stderr or None,
+                }
+            )
+
+    for mod in mod_targets:
+        cmd = [kernel, "olean", "--module", mod, "--mode", args.mode, "--check"]
+        if uniq_sp:
+            cmd.extend(["--search-path", ":".join(uniq_sp)])
+        if sysroot:
+            cmd.extend(["--sysroot", sysroot])
+        cmd.extend(build_common_flags(args, False, False))
+        rc, doc, stderr, ms = run_kernel(cmd)
+        worst_rc = max(worst_rc, rc)
+        doc = doc or {}
+        chk = doc.get("check") or doc
+        results.append(
+            {
+                "kind": "module",
+                "target": mod,
+                "accepted": bool(chk.get("accepted", False)) and rc == 0,
+                "exit_code": rc,
+                "elapsed_ms": round(ms, 3),
+                "decls_checked": chk.get("decls_checked", 0),
+                "exprs_visited": chk.get("exprs_visited", 0),
+                "used_axioms": chk.get("used_axioms", []),
+                "has_sorry_ax": bool(chk.get("has_sorry_ax", False)),
+                "error_kind": chk.get("error_kind"),
+                "first_error_decl": chk.get("first_error_decl"),
+                "ir_sha256": doc.get("ir_sha256"),
+                "lean_version": doc.get("lean_version") or lean_ver,
+                "stderr": stderr or None,
+            }
+        )
+
+    ok = worst_rc == 0 and bool(results) and all(r["accepted"] for r in results)
+    summary = {
+        "schema": "lamb_check_v1",
+        "ok": ok,
+        "kernel": kernel,
+        "project_root": str(project_root) if project_root else None,
+        "lean_version": lean_ver,
+        "lean_supported_432_435": lean_supported,
+        "compat": args.compat,
+        "modules_or_files": len(results),
+        "has_sorry_ax": any(r.get("has_sorry_ax", False) for r in results),
+        "results": results,
+    }
+
+    if args.json:
+        print(json.dumps(summary, sort_keys=True))
+    else:
+        hdr = f"lamb-check kernel={Path(kernel).name} lean={lean_ver or 'unknown'}"
+        if lean_ver and not lean_supported:
+            hdr += " (outside 4.32-4.35)"
+        if project_root:
+            hdr += f" root={project_root.name}"
+        print(hdr)
+        for r in results:
+            print(format_human_row(r))
+        passed = sum(1 for r in results if r["accepted"])
+        total_ms = sum(r["elapsed_ms"] for r in results)
+        sorry_note = " [SORRY DETECTED]" if summary["has_sorry_ax"] else ""
+        print(f"Summary: {passed}/{len(results)} passed in {total_ms:.2f}ms{sorry_note}")
+    return 0 if ok else (worst_rc if worst_rc != 0 else 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

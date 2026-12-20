@@ -1,0 +1,28 @@
+name = "LambKernelX86"
+version = "0.1.0"
+defaultTargets = ["LambKernelX86", "X86Verify"]
+
+# Populate .lake/rattle with a pinned sparse checkout of the x86-model repo.
+# Lake must never resolve a moving Git revision or use the Stage 2 environment.
+[[require]]
+name = "x86"
+path = ".lake/rattle/x86/lean"
+
+[[require]]
+name = "x86-user"
+path = ".lake/rattle/x86-user/lean"
+
+[[require]]
+name = "x86-demo"
+path = ".lake/rattle/x86-demo"
+
+[[require]]
+name = "x86-run"
+path = ".lake/rattle/x86-run"
+
+[[lean_lib]]
+name = "X86Verify"
+globs = ["X86Verify.+"]
+
+[[lean_lib]]
+name = "LambKernelX86"

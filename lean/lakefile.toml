@@ -1,0 +1,10 @@
+name = "LambKernel"
+version = "0.1.0"
+defaultTargets = ["LambKernel", "lamb-kernel-lean-check"]
+
+[[lean_lib]]
+name = "LambKernel"
+
+[[lean_exe]]
+name = "lamb-kernel-lean-check"
+root = "Main"

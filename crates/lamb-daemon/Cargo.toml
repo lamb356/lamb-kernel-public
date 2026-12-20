@@ -1,0 +1,13 @@
+[package]
+name = "lamb-daemon"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Local incremental Lean elaboration service, outside the lamb-kernel TCB"
+
+[workspace]
+
+# Reuse the kernel CLI's strict JSON codec. No registry downloads or build scripts.
+[dependencies]
+lamb-kernel-core = { path = "../lamb-kernel-core" }
+lamb-olean-adapter = { path = "../lamb-olean-adapter" }
