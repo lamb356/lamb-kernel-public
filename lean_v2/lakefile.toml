@@ -8,3 +8,7 @@ name = "LambKernelV2"
 [[lean_exe]]
 name = "lamb_v2_ref"
 root = "Main"
+
+[[lean_exe]]
+name = "lamb_cert_check"
+root = "CertCheck"

@@ -154,35 +154,176 @@ pub(crate) struct Eval<'a> {
     #[cfg(feature="trace")] pub stats:[u64;18],
 }
 
+pub(crate) struct EvalScratch {
+    frames: Vec<Frame>,
+    skew: Vec<(u16, u16)>,
+    blocks: Vec<Term>,
+    bind_index: Box<[u32]>,
+    pair_index: Box<[u32]>,
+    inst_index: Box<[u32]>,
+    aliases: Box<[AliasSet]>,
+    generation: u32,
+    alias_gen: u16,
+    binders: Memo,
+    locals: Vec<Local>,
+    level_args: Vec<u32>,
+    pairs: Vec<(Term, Term)>,
+    projections: Vec<Projection>,
+    large: Vec<u128>,
+    inst: Unary,
+    infer_memo: Unary,
+    checked: Unary,
+    whnf_memo: Unary,
+    eq_memo: crate::cache::Equality,
+    charge_cache: Box<[(u32, u32)]>,
+    charge_visited: Box<[u64]>,
+    charge_work: Box<[(u32, u16)]>,
+    charge_gen: u32,
+    var_cache: Box<[std::cell::Cell<(u64, Term)>]>,
+}
+
+impl Default for EvalScratch {
+    fn default() -> Self {
+        Self {
+            frames: Vec::new(),
+            skew: Vec::new(),
+            blocks: Vec::new(),
+            bind_index: Box::new([]),
+            pair_index: Box::new([]),
+            inst_index: Box::new([]),
+            aliases: Box::new([]),
+            generation: 0,
+            alias_gen: 1,
+            binders: Memo::new(0),
+            locals: Vec::new(),
+            level_args: Vec::new(),
+            pairs: Vec::new(),
+            projections: Vec::new(),
+            large: Vec::new(),
+            inst: Unary::new(0),
+            infer_memo: Unary::new(0),
+            checked: Unary::new(0),
+            whnf_memo: Unary::new(0),
+            eq_memo: crate::cache::Equality::new(0),
+            charge_cache: Box::new([]),
+            charge_visited: Box::new([]),
+            charge_work: Box::new([]),
+            charge_gen: 0,
+            var_cache: Box::new([]),
+        }
+    }
+}
+
 impl<'a> Eval<'a> {
+    #[cfg(test)]
     pub fn new(env:&'a SharedEnv, buf:&'a mut [u32]) -> Checked<Self> {
+        Self::with_scratch(env, buf, EvalScratch::default())
+    }
+
+    pub fn with_scratch(env:&'a SharedEnv, buf:&'a mut [u32], mut s: EvalScratch) -> Checked<Self> {
         let p=env.nodes.len().next_power_of_two().ilog2().saturating_sub(3).clamp(5,11);
         let large=env.nodes.len()>32768;
-        let pm=p;
-        let peq=p;
+        let pm=if large {12} else {p};
+        let peq=if large {12} else {p};
         let alias_pow=if large {p.saturating_sub(1)} else {p.saturating_sub(2)};
-        let (vc_len,var_shift)=if large {(8192,19)} else {(1024,22)};
+        let (vc_len,var_shift)=if large {(1024,22)} else {(512,23)};
         if buf.len()>UNIVERSE_WORDS || env.levels.len()>UNIVERSE_WORDS {return Err(ErrorKind::ArenaOom);}
-        let cap=|n:usize| if env.nodes.len()>4096 {n} else {16};
-        let mut frames=Vec::with_capacity(cap(MAX_FRAMES));
-        frames.push(Frame::default());
-        let mut skew=Vec::with_capacity(cap(MAX_FRAMES));
-        skew.push((0,0));
-        let eval=Self {env, univ:Universe::new(buf,env)?,frames,skew,blocks:Vec::new(),
-            locals:Vec::with_capacity(cap(MAX_LOCALS)),level_args:Vec::new(),pairs:Vec::with_capacity(cap(MAX_PAIRS)),projections:Vec::new(),large:Vec::new(),
-            bind_index:vec![0;2<<p].into_boxed_slice(),
-            pair_index:vec![0;1<<p].into_boxed_slice(),inst_index:vec![0;1<<p.min(10)].into_boxed_slice(),
-            aliases:vec![EMPTY_ALIAS;1<<alias_pow].into_boxed_slice(),generation:0,alias_gen:1,bound:EMPTY,
-            binders:Memo::new(p.min(9)),inst:Unary::new(p.min(9)),
-            infer_memo:Unary::new(pm),checked:Unary::new(p.min(9)),whnf_memo:Unary::new(pm),eq_memo:crate::cache::Equality::new(peq),
-            visited:0,substitutions:0,charge_cache:vec![(SENTINEL,0);1024].into_boxed_slice(),
-            charge_visited:vec![0;1024].into_boxed_slice(),charge_work:vec![(0,0);1024].into_boxed_slice(),charge_gen:0,
-            row:0,var_cache:vec![std::cell::Cell::new((0,EMPTY));vc_len].into_boxed_slice(),var_shift,fuel:MAX_WORK,peak:0,#[cfg(feature="trace")] hist:std::env::var_os("LAMB_HIST").map(|_|vec![[0;5];env.nodes.len()]),#[cfg(feature="trace")] stats:[0;18]};
+        let cap=|n:usize| if env.nodes.len()>4096 {n.min(2048)} else {16};
+        s.frames.clear();
+        if s.frames.capacity()<cap(MAX_FRAMES) {s.frames.reserve(cap(MAX_FRAMES));}
+        s.frames.push(Frame::default());
+        s.skew.clear();
+        if s.skew.capacity()<cap(MAX_FRAMES) {s.skew.reserve(cap(MAX_FRAMES));}
+        s.skew.push((0,0));
+        s.blocks.clear();
+        s.locals.clear();
+        if s.locals.capacity()<cap(MAX_LOCALS) {s.locals.reserve(cap(MAX_LOCALS));}
+        s.level_args.clear();
+        s.pairs.clear();
+        if s.pairs.capacity()<cap(MAX_PAIRS) {s.pairs.reserve(cap(MAX_PAIRS));}
+        s.projections.clear();
+        s.large.clear();
+
+        let bi_len = 2usize << p;
+        let pi_len = 1usize << p;
+        let ii_len = 1usize << p.min(10);
+        let al_len = 1usize << alias_pow;
+        if s.bind_index.len() != bi_len { s.bind_index = vec![0; bi_len].into_boxed_slice(); }
+        if s.pair_index.len() != pi_len { s.pair_index = vec![0; pi_len].into_boxed_slice(); }
+        if s.inst_index.len() != ii_len { s.inst_index = vec![0; ii_len].into_boxed_slice(); }
+        if s.aliases.len() != al_len { s.aliases = vec![EMPTY_ALIAS; al_len].into_boxed_slice(); s.alias_gen = 1; }
+        let p9 = p.min(9);
+        if s.binders.words() != (1usize << p9) * 16 { s.binders = Memo::new(p9); } else { s.binders.counts = Default::default(); }
+        if s.inst.words() != (1usize << p9.saturating_sub(1)) * 16 { s.inst = Unary::new(p9); } else { s.inst.counts = Default::default(); }
+        if s.infer_memo.words() != (1usize << pm.saturating_sub(1)) * 16 { s.infer_memo = Unary::new(pm); } else { s.infer_memo.counts = Default::default(); }
+        if s.checked.words() != (1usize << p9.saturating_sub(1)) * 16 { s.checked = Unary::new(p9); } else { s.checked.counts = Default::default(); }
+        if s.whnf_memo.words() != (1usize << pm.saturating_sub(1)) * 16 { s.whnf_memo = Unary::new(pm); } else { s.whnf_memo.counts = Default::default(); }
+        if s.eq_memo.words() != (1usize << peq.saturating_sub(1)) * 16 { s.eq_memo = crate::cache::Equality::new(peq); } else { s.eq_memo.counts = Default::default(); }
+        if s.charge_cache.len() != 1024 { s.charge_cache = vec![(SENTINEL, 0); 1024].into_boxed_slice(); }
+        else { s.charge_cache.fill((SENTINEL, 0)); }
+        if s.charge_visited.len() != 1024 { s.charge_visited = vec![0; 1024].into_boxed_slice(); s.charge_gen = 0; }
+        if s.charge_work.len() != 1024 { s.charge_work = vec![(0, 0); 1024].into_boxed_slice(); }
+        if s.var_cache.len() != vc_len {
+            s.var_cache = vec![std::cell::Cell::new((0, EMPTY)); vc_len].into_boxed_slice();
+        }
+        if s.generation >= u32::MAX - 4096 {
+            s.var_cache.fill(std::cell::Cell::new((0, EMPTY)));
+            s.generation = 0;
+        }
+        let eval=Self {env, univ:Universe::new(buf,env)?,frames:s.frames,skew:s.skew,blocks:s.blocks,
+            locals:s.locals,level_args:s.level_args,pairs:s.pairs,projections:s.projections,large:s.large,
+            bind_index:s.bind_index,pair_index:s.pair_index,inst_index:s.inst_index,
+            aliases:s.aliases,generation:s.generation,alias_gen:s.alias_gen,bound:EMPTY,
+            binders:s.binders,inst:s.inst,
+            infer_memo:s.infer_memo,checked:s.checked,whnf_memo:s.whnf_memo,eq_memo:s.eq_memo,
+            visited:0,substitutions:0,charge_cache:s.charge_cache,
+            charge_visited:s.charge_visited,charge_work:s.charge_work,charge_gen:s.charge_gen,
+            row:0,var_cache:s.var_cache,var_shift,fuel:MAX_WORK,peak:0,#[cfg(feature="trace")] hist:std::env::var_os("LAMB_HIST").map(|_|vec![[0;5];env.nodes.len()]),#[cfg(feature="trace")] stats:[0;18]};
         let bytes=16*(MAX_FRAMES+MAX_LOCALS+MAX_PAIRS+MAX_PROJECTIONS+MAX_INTS)
             +8*MAX_BLOCKS+4*(MAX_LEVEL_ARGS+2*UNIVERSE_WORDS+eval.table_words());
         let worker_cap=if env.nodes.len()>4096 {4<<20} else {WORKER_BYTES};
         if bytes>worker_cap {return Err(ErrorKind::ArenaOom);}
         Ok(eval)
+    }
+
+    pub(crate) fn into_scratch(mut self) -> EvalScratch {
+        if self.frames.capacity() > 16384 {
+            self.frames = Vec::new();
+            self.skew = Vec::new();
+        }
+        if self.pairs.capacity() > 8192 {
+            self.pairs = Vec::new();
+        }
+        if self.locals.capacity() > 4096 {
+            self.locals = Vec::new();
+        }
+        EvalScratch {
+            frames: self.frames,
+            skew: self.skew,
+            blocks: self.blocks,
+            bind_index: self.bind_index,
+            pair_index: self.pair_index,
+            inst_index: self.inst_index,
+            aliases: self.aliases,
+            generation: self.generation,
+            alias_gen: self.alias_gen,
+            binders: self.binders,
+            locals: self.locals,
+            level_args: self.level_args,
+            pairs: self.pairs,
+            projections: self.projections,
+            large: self.large,
+            inst: self.inst,
+            infer_memo: self.infer_memo,
+            checked: self.checked,
+            whnf_memo: self.whnf_memo,
+            eq_memo: self.eq_memo,
+            charge_cache: self.charge_cache,
+            charge_visited: self.charge_visited,
+            charge_work: self.charge_work,
+            charge_gen: self.charge_gen,
+            var_cache: self.var_cache,
+        }
     }
     pub fn start(&mut self,row:u32,first:bool) -> Checked<()> {
         self.row=row;
@@ -507,7 +648,6 @@ impl<'a> Eval<'a> {
     fn var(&self,ctx:u32,i:u32) -> Term {
         let f=self.frames[ctx as usize];
         if f.width==0 {
-            if i==0 {return f.arg;}
             let sp=u32::from(f.span);
             if i<sp {return self.frames[(ctx-i) as usize].arg;}
             if sp==0 {return EMPTY;}
@@ -558,24 +698,17 @@ impl<'a> Eval<'a> {
                 }
                 i-=width;
                 ctx=u32::from(f.parent);
-            } else if i==0 {
-                break f.arg;
             } else {
                 let sp=u32::from(f.span);
                 if i<sp {break frames[idx-i as usize].arg;}
                 if sp==0 {break EMPTY;}
-                if i>sp {
-                    let (sk,st)=skew[idx];
-                    let su=u32::from(st);
-                    let take=su>sp && i>=su;
-                    let step=if take {su} else {sp};
-                    let next=if take {sk} else {f.jump};
-                    i-=step;
-                    ctx=u32::from(next);
-                    continue;
-                }
-                i-=sp;
-                ctx=u32::from(f.jump);
+                let (sk,st)=skew[idx];
+                let su=u32::from(st);
+                let take=su>sp && i>=su;
+                let step=if take {su} else {sp};
+                let next=if take {sk} else {f.jump};
+                i-=step;
+                ctx=u32::from(next);
             }
         }
     }
@@ -631,8 +764,9 @@ impl<'a> Eval<'a> {
             }
         }
         let empty=tags.wrapping_sub(0x0101_0101_0101_0101) & !tags & 0x0080_8080_8080_8080;
-        let way=if empty!=0 {(empty.trailing_zeros()>>3) as usize}
-                else {(((h>>56) as u32*7)>>8) as usize};
+        let evict=(((h>>56) as u32*7)>>8) as usize;
+        let tz_empty=(empty.trailing_zeros()>>3) as usize;
+        let way=if empty!=0 {tz_empty} else {evict};
         let set=&mut self.aliases[idx];
         set.entries[way]=target;
         let shift=way*8;
@@ -666,6 +800,11 @@ impl<'a> Eval<'a> {
         let has_lv=if a.dynamic() {self.node(a).levels()} else {(a.code & ULEV)!=0};
         if has_lv && self.frames[x as usize].levels!=self.frames[y as usize].levels {return false;}
         if mask==other {
+            if mask==0 {return true;}
+            if (mask&(mask-1))==0 {
+                let tz=mask.trailing_zeros();
+                return self.var(x,tz)==self.var(y,tz);
+            }
             while mask!=0 && x!=y {
                 let l=self.frames[x as usize];
                 let r=self.frames[y as usize];
@@ -959,7 +1098,46 @@ impl SharedEnv {
             id | ((n.tag as u32)<<SHIFT) | if n.loose>0 {OPEN} else {0} | if n.levels() {ULEV} else {0}
         }
         self.compile_cases();
-        let refs:Vec<_>=self.nodes.iter().copied().enumerate().map(|(i,n)|encode_node(i as u32,n)).collect();
+        for r in &mut self.rec {
+            for rule in &mut r.rules {
+                let k=r.prefix+rule.fields;
+                if (1..64).contains(&k) {
+                    // Only a syntactic lambda at every position licenses
+                    // this direct contraction. Leave other rules generic.
+                    let mut b=rule.rhs;
+                    for _ in 0..k {
+                        let n=self.nodes[b as usize].node;
+                        if n.tag!=LAM {b=SENTINEL;break;}
+                        b=n.b;
+                    }
+                    rule.body=b;
+                }
+            }
+        }
+        let n_nodes=self.nodes.len();
+        let mut refs=Vec::with_capacity(n_nodes);
+        for i in 0..n_nodes {
+            let (prior,tail)=self.nodes.split_at_mut(i);
+            let n=&mut tail[0].node;
+            refs.push(encode_node(i as u32,*n));
+            let tag=n.tag;
+            if tag==APP {
+                let fa=n.a;
+                let f=prior[fa as usize].node;
+                n.c=if f.tag==APP {f.c} else {refs[fa as usize]};
+                n.a=refs[fa as usize];
+                n.b=refs[n.b as usize];
+            } else if matches!(tag,PI|LAM) {
+                n.a=refs[n.a as usize];
+                n.b=refs[n.b as usize];
+            } else if tag==LET {
+                n.a=refs[n.a as usize];
+                n.b=refs[n.b as usize];
+                n.c=refs[n.c as usize];
+            } else if tag==PROJ {
+                n.c=refs[n.c as usize];
+            }
+        }
         let code=|id:u32| refs[id as usize];
         for e in &mut self.entries[1..] {
             e.ty=code(e.ty);
@@ -975,32 +1153,9 @@ impl SharedEnv {
         for r in &mut self.rec {
             if r.k_type!=SENTINEL {r.k_type=code(r.k_type);}
             for rule in &mut r.rules {
-                let k=r.prefix+rule.fields;
-                if (1..64).contains(&k) {
-                    // Only a syntactic lambda at every position licenses
-                    // this direct contraction. Leave other rules generic.
-                    let mut b=rule.rhs;
-                    for _ in 0..k {
-                        let n=self.nodes[b as usize];
-                        if n.tag!=LAM {b=SENTINEL;break;}
-                        b=n.b;
-                    }
-                    if b!=SENTINEL {rule.body=code(b);}
-                }
+                if rule.body!=SENTINEL {rule.body=code(rule.body);}
                 rule.rhs=code(rule.rhs);
             }
-        }
-        for i in 0..self.nodes.len() {
-            let (prior,tail)=self.nodes.split_at_mut(i);
-            let n=&mut tail[0];
-            // An application has one spare word. Cache its leftmost
-            // reference here, before turning its children into closures.
-            if n.tag==APP {
-                let f=prior[n.a as usize];
-                n.c=if f.tag==APP {f.c} else {code(n.a)};
-            }
-            if matches!(n.tag,APP|PI|LAM|LET) {n.a=code(n.a);n.b=code(n.b);}
-            if matches!(n.tag,LET|PROJ) {n.c=code(n.c);}
         }
     }
 }

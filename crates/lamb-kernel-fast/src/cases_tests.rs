@@ -190,19 +190,19 @@ fn rejects(change: impl FnOnce(&mut SharedEnv, Roots)) {
 #[test]
 fn rejects_recursive_results_and_captured_or_missing_fields() {
     // Keeping the hypothesis instead of t preserves arity but changes the result.
-    rejects(|e, r| e.nodes[r.tail as usize].b = r.vars[0]);
+    rejects(|e, r| e.nodes[r.tail as usize].node.b = r.vars[0]);
     // A direct step would receive h, t and the recursive call.
     rejects(|e, r| {
         let step_app = e.node(r.body).a;
-        e.nodes[step_app as usize].b = r.vars[1];
+        e.nodes[step_app as usize].node.b = r.vars[1];
     });
     // The result head must come from outside the forwarding lambda.
     rejects(|e, r| {
         let step_h = e.node(r.tail).a;
-        e.nodes[step_h as usize].a = r.vars[2];
+        e.nodes[step_h as usize].node.a = r.vars[2];
     });
-    rejects(|e, r| e.nodes[r.tail as usize].b = r.vars[3]);
-    rejects(|e, r| e.nodes[r.tail as usize].b = r.vars[2]);
+    rejects(|e, r| e.nodes[r.tail as usize].node.b = r.vars[3]);
+    rejects(|e, r| e.nodes[r.tail as usize].node.b = r.vars[2]);
     rejects(|e, r| e.rec[0].rules[1].rhs = r.cons);
 }
 
@@ -229,8 +229,8 @@ fn rejects_unsafe_declarations_and_malformed_wrappers() {
     rejects(|e, _| e.entries[REC as usize].row = 1);
     rejects(|e, _| e.entries[CASES as usize].value = SENTINEL);
     rejects(|e, r| e.entries[CASES as usize].value = r.body);
-    rejects(|e, r| e.nodes[r.body as usize].b = 0);
-    rejects(|e, r| e.nodes[r.body as usize].b = r.vars[5]);
+    rejects(|e, r| e.nodes[r.body as usize].node.b = 0);
+    rejects(|e, r| e.nodes[r.body as usize].node.b = r.vars[5]);
     rejects(|e, r| {
         let short = e.node(r.body).a;
         e.entries[CASES as usize].value = bind(e, 5, short);

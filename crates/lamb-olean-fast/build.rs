@@ -67,7 +67,7 @@ fn main() {
     let (imports, _) = load.split_once("/// Global interned Lean").unwrap();
     let (_, body) = load.split_once("    pub fn intern_dotted").unwrap();
     let load = format!(
-        "{imports}use crate::index::{{ByName, NamePool, Stack, Visiting}};\n\
+        "{imports}use crate::index::{{ByName, FastMap, FastSet, NamePool, Stack, Visiting}};\n\
         impl NamePool {{\n    pub fn intern_dotted{body}"
     );
     let load = load
@@ -82,17 +82,54 @@ fn main() {
         .replace("ByName<usize> = HashMap::new()", "ByName<usize> = ByName::new(pool.names.len())")
         .replace("const2mod.entry(cname).or_insert(mod_idx);", "const2mod.insert_first(cname, mod_idx);")
         .replace("let mut const_names = Vec::with_capacity(cnames_arr.len());",
-                 "name_memo.reserve(cnames_arr.len()); let mut const_names = Vec::with_capacity(cnames_arr.len());");
+                 "name_memo.reserve(cnames_arr.len()); let mut const_names = Vec::with_capacity(cnames_arr.len());")
+        .replace("HashMap<", "FastMap<")
+        .replace("HashSet<", "FastSet<")
+        .replace("HashMap::new()", "FastMap::default()")
+        .replace("HashSet::new()", "FastSet::default()")
+        .replace(
+            "    emitted_leaders: FastSet<u32>,\n    in_progress: FastSet<u32>,\n    quot_emitted: bool,",
+            "    emitted_leaders: FastSet<u32>,\n    in_progress: FastSet<u32>,\n    quot_emitted: bool,\n    scratch_seen_expr: FastSet<u64>,\n    scratch_seen_const: FastSet<u32>,\n    scratch_dep_stack: Vec<u64>,\n    scratch_lvl_visiting: FastSet<u64>,\n    scratch_expr_visiting: FastSet<u64>,",
+        )
+        .replace(
+            "        emitted_leaders: FastSet::default(),\n        in_progress: FastSet::default(),\n        quot_emitted: false,",
+            "        emitted_leaders: FastSet::default(),\n        in_progress: FastSet::default(),\n        quot_emitted: false,\n        scratch_seen_expr: FastSet::default(),\n        scratch_seen_const: FastSet::default(),\n        scratch_dep_stack: Vec::new(),\n        scratch_lvl_visiting: FastSet::default(),\n        scratch_expr_visiting: FastSet::default(),",
+        )
+        .replace(
+            "        let mut seen_expr: FastSet<u64> = FastSet::default();\n        let mut seen_const: FastSet<u32> = FastSet::default();\n        let mut stack: Vec<u64> = vec![root_ptr];",
+            "        self.scratch_seen_expr.clear();\n        self.scratch_seen_const.clear();\n        self.scratch_dep_stack.clear();\n        self.scratch_dep_stack.push(root_ptr);\n        let seen_expr = &mut self.scratch_seen_expr;\n        let seen_const = &mut self.scratch_seen_const;\n        let stack = &mut self.scratch_dep_stack;",
+        )
+        .replace(
+            "        let mut visiting: FastSet<u64> = FastSet::default();\n\n        while let Some((ptr, expanded)) = stack.pop() {\n            if RegionChain::is_scalar(ptr)",
+            "        let mut visiting = std::mem::take(&mut self.scratch_lvl_visiting);\n        visiting.clear();\n        let res = (|| -> Result<u32, OleanError> {\n        while let Some((ptr, expanded)) = stack.pop() {\n            if RegionChain::is_scalar(ptr)",
+        )
+        .replace(
+            "        self.modules[mod_idx]\n            .level_memo\n            .get(&root_ptr)\n            .copied()\n            .ok_or_else(|| OleanError::Format(\"failed to decode Level\".into()))",
+            "        self.modules[mod_idx]\n            .level_memo\n            .get(&root_ptr)\n            .copied()\n            .ok_or_else(|| OleanError::Format(\"failed to decode Level\".into()))\n        })();\n        self.scratch_lvl_visiting = visiting;\n        res",
+        )
+        .replace(
+            "        let mut visiting: FastSet<u64> = FastSet::default();\n\n        while let Some((ptr, expanded)) = stack.pop() {\n            if self.modules[mod_idx].expr_memo.contains_key(&ptr)",
+            "        let mut visiting = std::mem::take(&mut self.scratch_expr_visiting);\n        visiting.clear();\n        let res = (|| -> Result<u32, OleanError> {\n        while let Some((ptr, expanded)) = stack.pop() {\n            if self.modules[mod_idx].expr_memo.contains_key(&ptr)",
+        )
+        .replace(
+            "        self.modules[mod_idx]\n            .expr_memo\n            .get(&root_ptr)\n            .copied()\n            .ok_or_else(|| OleanError::Format(\"failed to decode Expr\".into()))",
+            "        self.modules[mod_idx]\n            .expr_memo\n            .get(&root_ptr)\n            .copied()\n            .ok_or_else(|| OleanError::Format(\"failed to decode Expr\".into()))\n        })();\n        self.scratch_expr_visiting = visiting;\n        res",
+        );
     let load = load
         .replace("    want_json: bool,\n", "")
         .replace("Result<ExportResult, OleanError>", "Result<crate::Loaded, OleanError>")
         .replace("fn load_from_path(olean_path: &Path, pool: &mut NamePool)",
-                 "fn load_from_path(olean_path: &Path, pool: &mut NamePool, pinned: &mut bool)")
+                 "fn load_from_path(olean_path: &Path, pool: &mut NamePool, pinned: &mut bool, files: &mut Vec<PathBuf>)")
         .replace("let mut chain = RegionChain::new(main);",
-                 r#"*pinned &= main.header.lean_version == "4.35.0" && main.header.git_hash == crate::LEAN_435_GIT;
+                 r#"files.push(olean_path.to_path_buf());
+                    *pinned &= main.header.lean_version == "4.35.0" && main.header.git_hash == crate::LEAN_435_GIT;
                     let mut chain = RegionChain::new(main);"#)
-        .replace("let mut pool = NamePool::new();", "let mut official_435 = true; let mut pool = NamePool::new();")
-        .replace("LoadedModule::load_from_path(&path, &mut pool)?", "LoadedModule::load_from_path(&path, &mut pool, &mut official_435)?");
+        .replace("if server_path.is_file() {",
+                 "files.push(server_path.clone()); if server_path.is_file() {")
+        .replace("if priv_path.is_file() {",
+                 "files.push(priv_path.clone()); if priv_path.is_file() {")
+        .replace("let mut pool = NamePool::new();", "let mut official_435 = true; let mut loaded_files = Vec::new(); let mut pool = NamePool::new();")
+        .replace("LoadedModule::load_from_path(&path, &mut pool)?", "LoadedModule::load_from_path(&path, &mut pool, &mut official_435, &mut loaded_files)?");
     assert_eq!(
         load.matches("*pinned &=").count(),
         1,
@@ -103,9 +140,24 @@ fn main() {
         1,
         "missing import release check"
     );
+    assert_eq!(
+        load.matches("self.scratch_seen_expr.clear()").count(),
+        1,
+        "missing scratch_seen_expr optimization"
+    );
+    assert_eq!(
+        load.matches("std::mem::take(&mut self.scratch_lvl_visiting)").count(),
+        1,
+        "missing scratch_lvl_visiting optimization"
+    );
+    assert_eq!(
+        load.matches("std::mem::take(&mut self.scratch_expr_visiting)").count(),
+        1,
+        "missing scratch_expr_visiting optimization"
+    );
     code.push_str(&format!(
         "#[allow(dead_code,unused_imports)] mod loader {{\n{load}\n
-        Ok(crate::Loaded {{ doc: raw_doc, modules_loaded, lean_version, official_435 }})
+        Ok(crate::Loaded {{ doc: raw_doc, modules_loaded, lean_version, official_435, loaded_files }})
     }}\n}}\n"
     ));
 
@@ -122,9 +174,10 @@ fn main() {
             "pub(super) fn project(doc: &IrDoc, decls: &[DeclNode]) -> IrDoc",
         )
         .replace("doc.decls.len()", "decls.len()")
-        .replace("for d in &doc.decls", "for d in decls");
+        .replace("for d in &doc.decls", "for d in decls")
+        .replace("HashMap::new()", "HashMap::default()");
     code.push_str(&format!(
-        "mod canon {{\nuse std::collections::HashMap;\nuse super::ir_codec::*;\n
+        "mod canon {{\nuse crate::index::FastMap as HashMap;\nuse super::ir_codec::*;\n
         pub(super) fn canonical(doc: &IrDoc) -> IrDoc {{ project(doc, &doc.decls) }}
         struct DocCanonBuilder{canon}\ncanon_doc\n}}\n}}\n"
     ));

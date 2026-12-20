@@ -16,8 +16,9 @@ mod wire;
 mod worker;
 
 use protocol::{encode, failure, MAX_LINE};
+use server::{encode_binary_req, BinaryOp, BinaryReq, FRAME_MAGIC};
 use std::env;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,6 +32,7 @@ const HELP: &str = r#"lamb-daemon-v2 2.0.0  —  local incremental Lean elaborat
                     [--lean-4.35-compat]
   lamb-daemon-v2 warm FILE --socket PATH [--stdin] [--module NAME] [--kernel]
   lamb-daemon-v2 check-edit FILE --socket PATH [--stdin] [--module NAME] [--kernel]
+  lamb-daemon-v2 client --socket PATH [--binary]
   lamb-daemon-v2 status --socket PATH
   lamb-daemon-v2 stop --socket PATH
 
@@ -263,6 +265,175 @@ fn client(socket: &Path, mut msg: String) -> Result<u8> {
     Ok(code)
 }
 
+fn read_binary_reply(conn: &mut UnixStream, buf: &mut Vec<u8>) -> Result<(u8, String)> {
+    let mut hdr = [0u8; 5];
+    conn.read_exact(&mut hdr)
+        .map_err(|e| format!("daemon binary reply header: {e}"))?;
+    if hdr[0] != FRAME_MAGIC {
+        return Err(format!("unexpected binary reply magic 0x{:02x}", hdr[0]).into());
+    }
+    let len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
+    if len == 0 || (len as u64) > MAX_LINE + 1 {
+        return Err("invalid binary reply length".into());
+    }
+    buf.clear();
+    buf.resize(len, 0);
+    conn.read_exact(buf)
+        .map_err(|e| format!("daemon binary reply body: {e}"))?;
+    let code = buf[0];
+    let text = std::str::from_utf8(&buf[1..])?.to_owned();
+    Ok((code, text))
+}
+
+fn json_to_binary_req(line: &str) -> Result<BinaryReq> {
+    let mut obj = protocol::parse(line)?;
+    let op = match protocol::string(&obj, "op")? {
+        "warm" => BinaryOp::Warm,
+        "check-edit" => BinaryOp::CheckEdit,
+        "status" => BinaryOp::Status,
+        "stop" => BinaryOp::Stop,
+        other => return Err(format!("unknown operation '{other}'").into()),
+    };
+    let id = match obj.remove("id") {
+        None => None,
+        Some(protocol::Json::Int(i)) => {
+            Some(i.as_u64().ok_or("binary mode requires unsigned integer id")?)
+        }
+        _ => return Err("binary mode requires unsigned integer id".into()),
+    };
+    let edit = matches!(op, BinaryOp::Warm | BinaryOp::CheckEdit);
+    let file = if edit {
+        let raw = protocol::string(&obj, "file")?.to_owned();
+        let p = Path::new(&raw);
+        if p.is_absolute() {
+            raw
+        } else {
+            std::path::absolute(p)?
+                .to_str()
+                .ok_or("non-UTF-8 path")?
+                .to_owned()
+        }
+    } else {
+        String::new()
+    };
+    let module = match obj.remove("module") {
+        None => None,
+        Some(protocol::Json::Str(s)) if edit => Some(s),
+        _ => return Err("invalid or unexpected field 'module'".into()),
+    };
+    let source = match obj.remove("source") {
+        None => None,
+        Some(protocol::Json::Str(s)) if edit => Some(s),
+        _ => return Err("invalid or unexpected field 'source'".into()),
+    };
+    let kernel = match obj.remove("kernel") {
+        None => false,
+        Some(protocol::Json::Bool(b)) if edit => b,
+        _ => return Err("invalid or unexpected field 'kernel'".into()),
+    };
+    obj.remove("op");
+    if edit {
+        obj.remove("file");
+    }
+    if let Some((k, _)) = obj.iter().next() {
+        return Err(format!("unknown field '{k}'").into());
+    }
+    Ok(BinaryReq {
+        op,
+        id,
+        file,
+        module,
+        source,
+        kernel,
+    })
+}
+
+fn persistent_client(socket: &Path, binary: bool) -> Result<u8> {
+    let conn =
+        UnixStream::connect(socket).map_err(|e| format!("connect {}: {e}", socket.display()))?;
+    let mut writer = conn.try_clone()?;
+    let mut reader = BufReader::new(conn);
+    let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut line = String::new();
+    let mut reply_line = String::new();
+    let mut frame_in = Vec::with_capacity(8192);
+    let mut frame_out = Vec::with_capacity(8192);
+    loop {
+        line.clear();
+        let n = stdin_lock
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_line(&mut line)? as u64;
+        if n == 0 {
+            return Ok(0);
+        }
+        if n > MAX_LINE {
+            return Err("JSON line exceeds 64 MiB".into());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_stop = if binary {
+            let req = match json_to_binary_req(trimmed) {
+                Ok(r) => r,
+                Err(e) => {
+                    out.write_all(encode(&failure(e)).as_bytes())?;
+                    out.write_all(b"\n")?;
+                    out.flush()?;
+                    continue;
+                }
+            };
+            let stop = matches!(req.op, BinaryOp::Stop);
+            encode_binary_req(&req, &mut frame_out)?;
+            writer.write_all(&frame_out)?;
+            writer.flush()?;
+            let (_code, text) = read_binary_reply(reader.get_mut(), &mut frame_in)?;
+            out.write_all(text.as_bytes())?;
+            if !text.ends_with('\n') {
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+            stop
+        } else {
+            let stop = trimmed.contains("\"stop\"")
+                && protocol::parse(trimmed)
+                    .ok()
+                    .and_then(|o| o.get("op").and_then(|v| match v {
+                        protocol::Json::Str(s) => Some(s == "stop"),
+                        _ => None,
+                    }))
+                    == Some(true);
+            writer.write_all(trimmed.as_bytes())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            reply_line.clear();
+            let rn = reader
+                .by_ref()
+                .take(MAX_LINE + 1)
+                .read_line(&mut reply_line)? as u64;
+            if rn == 0 {
+                return Err("daemon closed without a reply".into());
+            }
+            if rn > MAX_LINE {
+                return Err("JSON line exceeds 64 MiB".into());
+            }
+            out.write_all(reply_line.as_bytes())?;
+            if !reply_line.ends_with('\n') {
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+            stop
+        };
+        if is_stop {
+            return Ok(0);
+        }
+    }
+}
+
 fn run() -> Result<u8> {
     let mut args = env::args_os().skip(1);
     let next_arg = |iter: &mut std::iter::Skip<env::ArgsOs>| -> Result<Option<String>> {
@@ -286,6 +457,7 @@ fn run() -> Result<u8> {
     let mut max_files = 2;
     let mut kernel_bin: Option<PathBuf> = None;
     let mut compat_435 = false;
+    let mut binary = false;
     while let Some(arg) = next_arg(&mut args)? {
         let edit = matches!(op.as_str(), "warm" | "check-edit");
         let mut value = || -> Result<String> {
@@ -301,7 +473,9 @@ fn run() -> Result<u8> {
                 return Ok(0);
             }
             "--socket" => socket = Some(value()?.into()),
-            "serve" | "warm" | "check-edit" | "status" | "stop" if op.is_empty() => op = arg,
+            "serve" | "warm" | "check-edit" | "client" | "status" | "stop" if op.is_empty() => {
+                op = arg
+            }
             "--root" if op == "serve" => root = value()?.into(),
             "--lean-version" if op == "serve" => lean_version = Some(value()?),
             "--lean-path" if op == "serve" => lean_path = Some(value()?),
@@ -309,6 +483,7 @@ fn run() -> Result<u8> {
             "--max-files" if op == "serve" => max_files = value()?.parse()?,
             "--lean-4.35-compat" if op == "serve" => compat_435 = true,
             "--kernel-bin" if op == "serve" => kernel_bin = Some(value()?.into()),
+            "--binary" if op == "client" => binary = true,
             "--stdin" if edit => stdin = true,
             "--kernel" if edit => kernel = true,
             "--module" if edit => module = Some(value()?),
@@ -321,6 +496,9 @@ fn run() -> Result<u8> {
         return Err("expected a command (see --help)".into());
     }
     let socket = socket.ok_or("missing --socket PATH or LAMB_DAEMON_SOCKET")?;
+    if op == "client" {
+        return persistent_client(&socket, binary);
+    }
     if op == "serve" {
         let root = root.canonicalize()?;
         if !root.is_dir() || max_files == 0 {

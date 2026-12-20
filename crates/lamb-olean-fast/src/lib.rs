@@ -10,6 +10,8 @@ use std::{borrow::Cow, collections::BTreeSet, path::Path, time::Instant};
 
 mod digest;
 mod index;
+mod olean_cache;
+pub use olean_cache::OleanCache;
 use lamb_kernel_fast::typed as ir;
 mod fast_res {
     use super::*;
@@ -1455,11 +1457,12 @@ struct Loaded {
     doc: IrDoc,
     modules_loaded: usize,
     lean_version: String,
+    loaded_files: Vec<std::path::PathBuf>,
 }
 
 /// All fields needed to render a v1 olean --check report. lkir_bytes is
 /// the exact byte count of the equivalent canonical encoding.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ModuleCheck {
     pub ir_sha256: String,
     pub lkir_bytes: usize,
@@ -1511,7 +1514,8 @@ fn validated(doc: IrDoc) -> Result<ir::IrView<'static>, OleanError> {
 fn validated_export(doc: &IrDoc) -> Result<ir::IrView<'static>, OleanError> {
     // A malformed export is never accepted on fallback. Ask the original
     // adapter for its detailed validation error only on this failure path.
-    validated(canon::canonical(doc))
+    let mut scratch = fast_res::CanonScratch::new();
+    validated(scratch.project(doc, &doc.decls))
         .map_err(|invalid| ir_codec::canonicalize_doc(doc).err().unwrap_or(invalid))
 }
 
@@ -1577,6 +1581,7 @@ fn load_and_check_with_jobs(
         modules_loaded,
         lean_version,
         official_435,
+        loaded_files: _,
     } = loader::export_module_impl(module, paths, mode)?;
     if let Some(git) = official_worker_git {
         if git != LEAN_435_GIT || !official_435 || !cfg!(feature = "daemon-compat-435") {

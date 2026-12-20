@@ -4,12 +4,15 @@
 mod args;
 #[path = "../../lamb-kernel-cli/src/boundary.rs"]
 mod boundary;
+mod cert;
+mod decl_cache;
 mod jobs;
 #[path = "../../lamb-kernel-cli/src/json.rs"]
 mod json;
 #[path = "../../lamb-kernel-cli/src/prelude.rs"]
 mod prelude;
 mod report;
+mod serve;
 
 use args::Args;
 use boundary::check_lkir_in_arena;
@@ -44,6 +47,114 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
         Some(dir) => Some(CacheStore::open(dir).map_err(|e| error(args, "io_error", &e, ""))?),
         None => None,
     };
+    if let Some(dcache_dir) = args.decl_cache_dir {
+        let mut worker = Worker::new(args.jobs);
+        let start = Instant::now();
+        // Fast CLI path (no `--emit-cert`): overlap `exe_sha` with parallel file read + tree_sha256!
+        if args.emit_cert.is_none() {
+            let (store_res, prehash) = if args.jobs > 1 {
+                thread::scope(|s| {
+                    let h = s.spawn(|| decl_cache::DeclCacheStore::open(dcache_dir));
+                    let p = decl_cache::DeclCacheStore::prehash_file(
+                        args.paths[0],
+                        args.format,
+                        (args.jobs - 1).max(1),
+                    );
+                    (h.join().unwrap(), p)
+                })
+            } else {
+                (decl_cache::DeclCacheStore::open(dcache_dir), Ok(None))
+            };
+            let mut store = store_res.map_err(|e| error(args, "io_error", &e, ""))?;
+            let prehashed = prehash.map_err(|e| error(args, "malformed_ir", &e, ""))?;
+            let (oc, axioms, sha, first_err, mut stats) = store
+                .check_file_with_prehash(args.paths[0], args.format, args, &mut worker, prehashed)
+                .map_err(|e| error(args, "malformed_ir", &e, ""))?;
+            let elapsed = start.elapsed().as_nanos();
+            stats.phases.exe_sha_ns = store.open_exe_sha_ns();
+            if let Some(path) = args.perf {
+                let mut perf = report::check_perf(&oc, elapsed, sha.as_deref());
+                perf["decl_cache_total_decls"] = json!(stats.total_decls);
+                perf["decl_cache_hits"] = json!(stats.hits);
+                perf["decl_cache_hit_decls"] = json!(stats.hits);
+                perf["decl_cache_misses"] = json!(stats.misses);
+                perf["decl_cache_rechecked_decls"] = json!(stats.rechecked_decls);
+                perf["decl_cache_cone_decls"] = json!(stats.cone_decls);
+                perf["decl_cache_slice_decls_checked"] = json!(stats.slice_decls_checked);
+                perf["decl_cache_manifest_hit"] = json!(stats.manifest_hit);
+                perf["decl_cache_delta_reused_decls"] = json!(stats.delta_reused_decls);
+                perf["decl_cache_full_fallback"] = json!(stats.full_fallback);
+                perf["decl_cache_phases_ns"] = stats.phases.to_json();
+                if args.compat.is_lean4() {
+                    perf["compat"] = json!("lean4");
+                }
+                write(args, "--perf-out", path, line(&perf).as_bytes(), sha.as_deref().unwrap_or(""))?;
+            }
+            let mut out = report::fields(&oc, sha.as_deref());
+            out["used_axioms"] = json!(axioms);
+            out["first_error_decl"] = json!(first_err);
+            if args.compat.is_lean4() {
+                out["compat"] = json!("lean4");
+            }
+            print!("{}", line(&out));
+            return Ok(report::exit(&oc));
+        }
+        let t_read = Instant::now();
+        let bin = jobs::read(args.paths[0], args.format).map_err(malformed)?;
+        let file_read_ns = t_read.elapsed().as_nanos() as u64;
+        let store =
+            decl_cache::DeclCacheStore::open(dcache_dir).map_err(|e| error(args, "io_error", &e, ""))?;
+        let t_sha = Instant::now();
+        let sha = (!args.no_hash).then(|| jobs::digest(&bin));
+        let file_sha_ns = t_sha.elapsed().as_nanos() as u64;
+        let err_sha = sha.as_deref().unwrap_or("");
+        let t_val = Instant::now();
+        let view = jobs::validate(&bin).map_err(malformed)?;
+        let validate_ns = t_val.elapsed().as_nanos() as u64;
+        let (oc, axioms, mut stats) = store
+            .check(&view, args, &mut worker)
+            .map_err(|e| error(args, "io_error", &e, err_sha))?;
+        let elapsed = start.elapsed().as_nanos();
+        stats.phases.exe_sha_ns = store.open_exe_sha_ns();
+        stats.phases.file_read_ns = file_read_ns;
+        stats.phases.file_sha_ns = file_sha_ns;
+        stats.phases.validate_ns = validate_ns;
+        if let Some(cert_path) = args.emit_cert {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert(&view, sha.as_deref(), args.compat.is_lean4());
+                write(args, "--emit-cert", cert_path, cert_text.as_bytes(), err_sha)?;
+            }
+        }
+        if let Some(path) = args.perf {
+            let mut perf = report::check_perf(&oc, elapsed, sha.as_deref());
+            perf["decl_cache_total_decls"] = json!(stats.total_decls);
+            perf["decl_cache_hits"] = json!(stats.hits);
+            perf["decl_cache_hit_decls"] = json!(stats.hits);
+            perf["decl_cache_misses"] = json!(stats.misses);
+            perf["decl_cache_rechecked_decls"] = json!(stats.rechecked_decls);
+            perf["decl_cache_cone_decls"] = json!(stats.cone_decls);
+            perf["decl_cache_slice_decls_checked"] = json!(stats.slice_decls_checked);
+            perf["decl_cache_manifest_hit"] = json!(stats.manifest_hit);
+            perf["decl_cache_delta_reused_decls"] = json!(stats.delta_reused_decls);
+            perf["decl_cache_full_fallback"] = json!(stats.full_fallback);
+            perf["decl_cache_phases_ns"] = stats.phases.to_json();
+            if args.compat.is_lean4() {
+                perf["compat"] = json!("lean4");
+            }
+            write(args, "--perf-out", path, line(&perf).as_bytes(), err_sha)?;
+        }
+        let mut out = report::fields(&oc, sha.as_deref());
+        out["used_axioms"] = json!(axioms);
+        out["first_error_decl"] = json!(oc
+            .first_error_name_idx
+            .filter(|&n| n != 0)
+            .map(|n| format_ir_name(&view, n)));
+        if args.compat.is_lean4() {
+            out["compat"] = json!("lean4");
+        }
+        print!("{}", line(&out));
+        return Ok(report::exit(&oc));
+    }
     let bin = jobs::read(args.paths[0], args.format).map_err(malformed)?;
     if let Some(store) = cache.as_ref() {
         let sha = jobs::digest(&bin);
@@ -103,6 +214,12 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
         };
         store.put(&rec).map_err(|e| error(args, "io_error", &e, &sha))?;
         let out_sha = (!args.no_hash).then_some(sha.as_str());
+        if let Some(cert_path) = args.emit_cert {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert(&view, out_sha, args.compat.is_lean4());
+                write(args, "--emit-cert", cert_path, cert_text.as_bytes(), &sha)?;
+            }
+        }
         if args.no_hash {
             out["ir_sha256"] = serde_json::Value::Null;
         }
@@ -149,6 +266,13 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
         }
         write(args, "--perf-out", path, line(&perf).as_bytes(), err_sha)?;
     }
+    let err_sha = sha.as_deref().unwrap_or("");
+    if let Some(cert_path) = args.emit_cert {
+        if oc.accepted {
+            let (cert_text, _) = cert::emit_cert(&view, sha.as_deref(), args.compat.is_lean4());
+            write(args, "--emit-cert", cert_path, cert_text.as_bytes(), err_sha)?;
+        }
+    }
     let mut out = report::check(&view, &oc, &ids, sha.as_deref());
     if args.compat.is_lean4() {
         out["compat"] = json!("lean4");
@@ -158,6 +282,69 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
 }
 
 fn batch(args: &Args<'_>) -> Result<u8, u8> {
+    if let Some(dcache_dir) = args.decl_cache_dir {
+        let store =
+            decl_cache::DeclCacheStore::open(dcache_dir).map_err(|e| error(args, "io_error", &e, ""))?;
+        let start = Instant::now();
+        let mut worker = Worker::new(args.jobs);
+        let mut shas = Vec::with_capacity(args.paths.len());
+        let mut results = Vec::with_capacity(args.paths.len());
+        for (index, &path) in args.paths.iter().enumerate() {
+            let bin = jobs::read(path, args.format)
+                .map_err(|e| error(args, "malformed_ir", &format!("{path}: {e}"), ""))?;
+            let sha = if args.no_hash {
+                String::new()
+            } else {
+                jobs::digest(&bin)
+            };
+            let view = jobs::validate(&bin)
+                .map_err(|e| error(args, "malformed_ir", &format!("{path}: {e}"), &sha))?;
+            let t = Instant::now();
+            let (outcome, _axioms, _stats) = store
+                .check(&view, args, &mut worker)
+                .map_err(|e| error(args, "io_error", &e, &sha))?;
+            let ns = t.elapsed().as_nanos();
+            shas.push(sha);
+            results.push(Measurement { index, outcome, ns });
+        }
+        let elapsed = start.elapsed().as_nanos();
+        if let Some(path) = args.perf {
+            let avg = elapsed / u128::from(args.repeat);
+            let files: Vec<_> = args
+                .paths
+                .iter()
+                .zip(&shas)
+                .zip(&results)
+                .map(|((&p, s), m)| {
+                    let oc = &m.outcome;
+                    json!({
+                        "arena_words_peak": oc.arena_words_peak,
+                        "decls_checked": oc.decls_checked,
+                        "elapsed_ns": m.ns,
+                        "exprs_visited": oc.exprs_visited,
+                        "ir_sha256": (!args.no_hash).then_some(s.as_str()),
+                        "path": p,
+                    })
+                })
+                .collect();
+            let mut perf = json!({
+                "avg_pass_elapsed_ns": avg,
+                "elapsed_ns": elapsed,
+                "files": files,
+                "kernel": KERNEL,
+                "repeat": args.repeat,
+                "schema": "lamb_kernel_batch_perf_v1",
+                "warmup": args.warmup,
+            });
+            if args.compat.is_lean4() {
+                perf["compat"] = json!("lean4");
+            }
+            write(args, "--out-perf", path, line(&perf).as_bytes(), "")?;
+        }
+        let (summary, code) = report::batch_summary(args, &args.paths, &shas, &results);
+        print!("{}", line(&summary));
+        return Ok(code);
+    }
     if let Some(dir) = args.cache_dir {
         let store = CacheStore::open(dir).map_err(|e| error(args, "io_error", &e, ""))?;
         let start = Instant::now();
@@ -207,6 +394,11 @@ fn batch(args: &Args<'_>) -> Result<u8, u8> {
                 no_hash: true,
                 dedup: args.dedup,
                 cache_dir: None,
+                decl_cache_dir: None,
+                emit_cert: None,
+                socket: None,
+                stdio: false,
+                preload_modules: Vec::new(),
                 compat: args.compat,
             };
             let sub_bins: Vec<_> = miss_indices
@@ -494,7 +686,7 @@ fn run() -> u8 {
             return 0;
         }
         "--help" | "-h" | "help" => {
-            println!("lamb-kernel-v2 {}\n\n  lamb-kernel-v2 check FILE [--format auto|bin|json] [--jobs 1|4|8|12|16|auto] [--no-hash] [--cache-dir PATH] [--compat v1|lean4]\n  lamb-kernel-v2 batch FILE... [--jobs 1|4|8|12|16|auto] [--no-hash] [--dedup] [--cache-dir PATH] [--compat v1|lean4] [--warmup N] [--repeat N]\n  lamb-kernel-v2 olean --module NAME [--search-path DIRS] [--check] [--jobs 1|4|8|12|16|auto] [--compat v1|lean4]\n  lamb-kernel-v2 selftest\n\nChecks take --arena-words N, --memo-pow2 K and --perf-out PATH. --no-hash skips ir_sha256 (emits null). The default is --jobs 1.", env!("CARGO_PKG_VERSION"));
+            println!("lamb-kernel-v2 {}\n\n  lamb-kernel-v2 check FILE [--format auto|bin|json] [--jobs 1|4|8|12|16|auto] [--no-hash] [--cache-dir PATH] [--decl-cache-dir PATH] [--emit-cert PATH] [--compat v1|lean4]\n  lamb-kernel-v2 batch FILE... [--jobs 1|4|8|12|16|auto] [--no-hash] [--dedup] [--cache-dir PATH] [--decl-cache-dir PATH] [--compat v1|lean4] [--warmup N] [--repeat N]\n  lamb-kernel-v2 olean --module NAME [--search-path DIRS] [--check] [--jobs 1|4|8|12|16|auto] [--compat v1|lean4]\n  lamb-kernel-v2 serve (--socket PATH | --stdio) [--preload-module NAME]... [--sysroot DIR] [--search-path DIRS] [--decl-cache-dir PATH] [--compat v1|lean4] [--jobs N]\n  lamb-kernel-v2 selftest\n\nChecks take --arena-words N, --memo-pow2 K and --perf-out PATH. --no-hash skips ir_sha256 (emits null). The default is --jobs 1.", env!("CARGO_PKG_VERSION"));
             return 0;
         }
         "selftest" => {
@@ -510,7 +702,7 @@ fn run() -> u8 {
             print!("{}", line(&v));
             return u8::from(result.is_err());
         }
-        "check" | "batch" | "olean" => {}
+        "check" | "batch" | "olean" | "serve" => {}
         other => {
             return error(
                 &args,
@@ -527,6 +719,21 @@ fn run() -> u8 {
     match cmd {
         "check" => check(&args),
         "batch" => batch(&args),
+        "serve" => {
+            let res = if args.stdio {
+                serve::run_stdio(&args)
+            } else {
+                #[cfg(unix)]
+                {
+                    serve::run_socket(Path::new(args.socket.unwrap()), &args)
+                }
+                #[cfg(not(unix))]
+                {
+                    Err("--socket is only supported on Unix platforms".into())
+                }
+            };
+            res.map_err(|e| error(&args, "io_error", &e, ""))
+        }
         _ => olean(&args),
     }
     .unwrap_or_else(|code| code)

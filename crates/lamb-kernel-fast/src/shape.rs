@@ -2,7 +2,7 @@
 //! of free binder indices is kept separately. A candidate template match
 //! must use the same variables in both children, at exactly the same
 //! positions in that list. Hash collisions can only prevent sharing.
-use crate::env::{SharedEnv,APP,LAM,PI,VAR};
+use crate::env::{SharedEnv,APP,LAM,LET,PI,PROJ,VAR};
 
 // Project a subset of live indices onto their ranks in the parent.
 // This is the portable scalar version of a parallel bit extract.
@@ -22,60 +22,123 @@ fn ranks(mut subset:u64,all:u64) -> u64 {
 impl SharedEnv {
     pub fn templates(&mut self) {
         let n=self.nodes.len();
-        // Skip closed nodes (loose==0) so they never pollute lookup or evict
-        // open templates. High 6 bits of each u32 slot hold a hash tag to skip
-        // 63/64 collisions before chasing self.nodes[other]/self.meta[other].
-        let size=n.next_power_of_two().clamp(32,1<<17);
-        let mask=size-1;
-        let mut lookup=vec![u32::MAX;size];
+        // 4-way set-associative lookup in the same memory budget (up to 512 KiB).
+        // High 6 bits of each u32 slot hold a hash tag to skip 63/64 collisions.
+        let buckets=(n.next_power_of_two().clamp(128,1<<17))>>2;
+        let mask=buckets-1;
+        let mut lookup=vec![[u32::MAX;4];buckets];
         let mut var=u32::MAX;
         for i in 0..n {
-            let node=self.nodes[i];
+            let cur=self.nodes[i];
+            let node=cur.node;
             let id=i as u32;
             if node.tag==VAR && node.loose<64 {
                 var=var.min(id);
-                self.meta[i].shape=var;
+                self.nodes[i].meta.shape=var;
                 continue;
             }
-            if node.loose==0 || node.loose>=64 || !matches!(node.tag,APP|LAM|PI) {
-                self.meta[i].shape=id;
+            if node.loose==0 || node.loose>=64 || !matches!(node.tag,APP|LAM|PI|LET|PROJ) {
+                self.nodes[i].meta.shape=id;
                 continue;
             }
-            let x=self.meta[node.a as usize].shape;
-            let y=self.meta[node.b as usize].shape;
-            let h=x.wrapping_mul(0x9e3779b1)^y.wrapping_mul(0x85ebca77)^u32::from(node.tag);
+            let (x, y, z) = match node.tag {
+                PROJ => (node.a, node.b, self.nodes[node.c as usize].meta.shape),
+                LET => (
+                    self.nodes[node.a as usize].meta.shape,
+                    self.nodes[node.b as usize].meta.shape,
+                    self.nodes[node.c as usize].meta.shape,
+                ),
+                _ => (
+                    self.nodes[node.a as usize].meta.shape,
+                    self.nodes[node.b as usize].meta.shape,
+                    0,
+                ),
+            };
+            let h=x.wrapping_mul(0x9e3779b1)^y.wrapping_mul(0x85ebca77)^z.wrapping_mul(0xc2b2ae35)^u32::from(node.tag);
             // 6-bit tag above 25-bit node id; cap at 0x7e so packed != u32::MAX.
             let tag=(h>>25)&0x7e;
             let packed=id|(tag<<25);
-            let slot=&mut lookup[(h as usize)&mask];
-            let entry=*slot;
-            if entry!=u32::MAX && (entry>>25)==tag {
-                let other=entry&((1<<25)-1);
-                let old=self.nodes[other as usize];
-                if old.tag==node.tag && self.meta[old.a as usize].shape==x && self.meta[old.b as usize].shape==y {
-                    let am=self.meta[i].free;
-                    let bm=self.meta[other as usize].free;
-                    let a0=self.meta[node.a as usize].free;
-                    let b0=self.meta[old.a as usize].free;
-                    let a1=self.meta[node.b as usize].free;
-                    let b1=self.meta[old.b as usize].free;
-                    let bind=u64::from(node.tag!=APP);
-                    let matched=if am==bm {
-                        a0==b0 && (a1>>bind)==(b1>>bind)
-                    } else {
-                        am.count_ones()==bm.count_ones() && a1&bind==b1&bind
-                            && a0.count_ones()==b0.count_ones()
-                            && (a1>>bind).count_ones()==(b1>>bind).count_ones()
-                            && ranks(a0,am)==ranks(b0,bm) && ranks(a1>>bind,am)==ranks(b1>>bind,bm)
-                    };
-                    if matched {
-                        self.meta[i].shape=other;
-                        continue;
+            let set=&mut lookup[(h as usize)&mask];
+            let mut found=u32::MAX;
+            let mut matched_way=0usize;
+            for way in 0..4 {
+                let entry=set[way];
+                if entry==u32::MAX {break;}
+                if (entry>>25)==tag {
+                    let other=entry&((1<<25)-1);
+                    let old_nm=self.nodes[other as usize];
+                    let old=old_nm.node;
+                    if old.tag==node.tag {
+                        let matched = match node.tag {
+                            PROJ => {
+                                old.a==x && old.b==y && self.nodes[old.c as usize].meta.shape==z
+                            }
+                            LET => {
+                                let oa=self.nodes[old.a as usize].meta;
+                                let ob=self.nodes[old.b as usize].meta;
+                                let oc=self.nodes[old.c as usize].meta;
+                                if oa.shape==x && ob.shape==y && oc.shape==z {
+                                    let ca=self.nodes[node.a as usize].meta;
+                                    let cb=self.nodes[node.b as usize].meta;
+                                    let cc=self.nodes[node.c as usize].meta;
+                                    let am=cur.meta.free;
+                                    let bm=old_nm.meta.free;
+                                    if am==bm {
+                                        ca.free==oa.free && cb.free==ob.free && (cc.free>>1)==(oc.free>>1) && (cc.free&1)==(oc.free&1)
+                                    } else {
+                                        am.count_ones()==bm.count_ones()
+                                            && (cc.free&1)==(oc.free&1)
+                                            && ca.free.count_ones()==oa.free.count_ones()
+                                            && cb.free.count_ones()==ob.free.count_ones()
+                                            && (cc.free>>1).count_ones()==(oc.free>>1).count_ones()
+                                            && ranks(ca.free,am)==ranks(oa.free,bm)
+                                            && ranks(cb.free,am)==ranks(ob.free,bm)
+                                            && ranks(cc.free>>1,am)==ranks(oc.free>>1,bm)
+                                    }
+                                } else { false }
+                            }
+                            _ => {
+                                let ca=self.nodes[node.a as usize].meta;
+                                let cb=self.nodes[node.b as usize].meta;
+                                let oa=self.nodes[old.a as usize].meta;
+                                let ob=self.nodes[old.b as usize].meta;
+                                if oa.shape==x && ob.shape==y {
+                                    let am=cur.meta.free;
+                                    let bm=old_nm.meta.free;
+                                    let a0=ca.free;
+                                    let b0=oa.free;
+                                    let a1=cb.free;
+                                    let b1=ob.free;
+                                    let bind=u64::from(node.tag!=APP);
+                                    if am==bm {
+                                        a0==b0 && (a1>>bind)==(b1>>bind)
+                                    } else {
+                                        am.count_ones()==bm.count_ones() && a1&bind==b1&bind
+                                            && a0.count_ones()==b0.count_ones()
+                                            && (a1>>bind).count_ones()==(b1>>bind).count_ones()
+                                            && ranks(a0,am)==ranks(b0,bm) && ranks(a1>>bind,am)==ranks(b1>>bind,bm)
+                                    }
+                                } else { false }
+                            }
+                        };
+                        if matched {
+                            found=other;
+                            matched_way=way;
+                            break;
+                        }
                     }
                 }
             }
-            *slot=packed;
-            self.meta[i].shape=id;
+            if found!=u32::MAX {
+                if matched_way!=0 {set.swap(0,matched_way);}
+                self.nodes[i].meta.shape=found;
+                continue;
+            }
+            set[3]=set[2];
+            set[2]=set[1];
+            set[1]=set[0];
+            set[0]=packed;
+            self.nodes[i].meta.shape=id;
         }
     }
 }

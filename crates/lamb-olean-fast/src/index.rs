@@ -1,9 +1,81 @@
 //! Loader indexes. Module-local pointers are transient. String storage is
 //! allocated exactly once per distinct (parent, segment) in the global pool.
 use lamb_olean_adapter::{NameNode, OleanError};
-use std::collections::{hash_map::RandomState, HashSet};
-use std::hash::BuildHasher;
+use std::collections::{hash_map::RandomState, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::ops::Index;
+
+/// Fast keyed multiply-xorshift hasher (zero extra deps, immune to static
+/// collision inputs when seeded from `RandomState`).
+#[derive(Clone, Copy)]
+pub struct FastBuildHasher {
+    seed: u64,
+}
+
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64),
+        }
+    }
+}
+
+pub struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0 ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        self.mix(bytes.len() as u64);
+        let chunks = bytes.chunks_exact(8);
+        let rem = chunks.remainder();
+        for c in chunks {
+            self.mix(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(self.seed)
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 #[derive(Clone, Copy, Hash)]
 enum Part<'a> {
@@ -27,7 +99,7 @@ pub struct NamePool {
     pub names: Vec<NameNode>,
     buckets: Vec<u32>,
     links: Vec<(u64, u32)>,
-    hasher: RandomState,
+    hasher: FastBuildHasher,
 }
 
 impl NamePool {
@@ -36,7 +108,7 @@ impl NamePool {
             names: vec![NameNode::Anon],
             buckets: vec![0; 1024],
             links: vec![(0, 0)],
-            hasher: RandomState::new(),
+            hasher: FastBuildHasher::default(),
         }
     }
 
@@ -96,7 +168,7 @@ const SHORT: usize = 8;
 pub struct Visiting {
     short: [u64; SHORT],
     count: usize,
-    spill: HashSet<u64>,
+    spill: FastSet<u64>,
 }
 
 impl Visiting {

@@ -257,6 +257,13 @@ impl DirtyNodeMap {
 
 const POST_BIT: u32 = 1 << 31;
 
+const HASH48_MASK: u64 = (1u64 << 48) - 1;
+
+std::thread_local! {
+    static NODE_H_CACHE: std::cell::RefCell<(Vec<u64>, u16)> =
+        const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
 #[inline(always)]
 fn feed_child_h64<const CYCLIC: bool>(
     mut h: u64,
@@ -265,6 +272,7 @@ fn feed_child_h64<const CYCLIC: bool>(
     cur_row: u32,
     entry_fp: &[EntryFp],
     node_h: &[u64],
+    gen_tag: u64,
     dirty_map: &DirtyNodeMap,
 ) -> u64 {
     if c & DYNAMIC != 0 {
@@ -282,11 +290,13 @@ fn feed_child_h64<const CYCLIC: bool>(
     } else {
         let cid = c & MASK;
         let ch = node_h[cid as usize];
-        let val = if CYCLIC && ch == 0 {
+        let val = if (ch & !HASH48_MASK) == gen_tag {
+            ch & HASH48_MASK
+        } else if CYCLIC {
             *dirty = true;
             dirty_map.get(cid).expect("child hashed before parent")
         } else {
-            ch
+            unreachable!("non-cyclic child hashed before parent")
         };
         h = mix64(h, 0x40_0000_0000);
         mix64(h, val)
@@ -301,8 +311,9 @@ fn hash_code_h64<const CYCLIC: bool>(
     cur_row: u32,
     entry_fp: &[EntryFp],
     node_h: &mut [u64],
+    gen_tag: u64,
     dirty_map: &mut DirtyNodeMap,
-    stack: &mut Vec<u32>,
+    stack: &mut Vec<(u32, crate::env::Node)>,
 ) -> u64 {
     let root = if code & DYNAMIC != 0 {
         let ef = entry_fp[(code & MASK) as usize];
@@ -321,31 +332,42 @@ fn hash_code_h64<const CYCLIC: bool>(
     let nodes = env.nodes.as_slice();
     let lists = env.lists.as_slice();
     let strings = env.strings.as_slice();
+    let root_cur = node_h[root as usize];
+    if (root_cur & !HASH48_MASK) == gen_tag {
+        return root_cur & HASH48_MASK;
+    }
+    if CYCLIC {
+        if let Some(v) = dirty_map.get(root) {
+            return v;
+        }
+    }
     stack.clear();
-    stack.push(root);
-    while let Some(raw) = stack.pop() {
+    stack.push((root, nodes[root as usize].node));
+    while let Some((raw, n)) = stack.pop() {
         let post = raw & POST_BIT != 0;
         let id = raw & !POST_BIT;
         let idx = id as usize;
-        if node_h[idx] != 0 || (CYCLIC && dirty_map.get(id).is_some()) {
+        let cur_h = node_h[idx];
+        if (cur_h & !HASH48_MASK) == gen_tag || (CYCLIC && dirty_map.get(id).is_some()) {
             continue;
         }
-        let n = nodes[idx];
         if !post {
             let mut pushed = false;
             let push_one = |c: u32,
                             pushed: &mut bool,
-                            stack: &mut Vec<u32>,
+                            stack: &mut Vec<(u32, crate::env::Node)>,
                             node_h: &[u64],
                             dirty_map: &DirtyNodeMap| {
                 if c & DYNAMIC == 0 && (c >> SHIFT) & 15 != 0 {
                     let cid = c & MASK;
-                    if node_h[cid as usize] == 0 && (!CYCLIC || dirty_map.get(cid).is_none()) {
+                    if (node_h[cid as usize] & !HASH48_MASK) != gen_tag
+                        && (!CYCLIC || dirty_map.get(cid).is_none())
+                    {
                         if !*pushed {
-                            stack.push(id | POST_BIT);
+                            stack.push((id | POST_BIT, n));
                             *pushed = true;
                         }
-                        stack.push(cid);
+                        stack.push((cid, nodes[cid as usize].node));
                     }
                 }
             };
@@ -386,13 +408,13 @@ fn hash_code_h64<const CYCLIC: bool>(
                 }
             }
             APP | LAM | PI => {
-                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.a, cur_row, entry_fp, node_h, dirty_map);
-                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.b, cur_row, entry_fp, node_h, dirty_map);
+                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.a, cur_row, entry_fp, node_h, gen_tag, dirty_map);
+                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.b, cur_row, entry_fp, node_h, gen_tag, dirty_map);
             }
             LET => {
-                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.a, cur_row, entry_fp, node_h, dirty_map);
-                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.b, cur_row, entry_fp, node_h, dirty_map);
-                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.c, cur_row, entry_fp, node_h, dirty_map);
+                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.a, cur_row, entry_fp, node_h, gen_tag, dirty_map);
+                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.b, cur_row, entry_fp, node_h, gen_tag, dirty_map);
+                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.c, cur_row, entry_fp, node_h, gen_tag, dirty_map);
             }
             PROJ => {
                 let ef = entry_fp[n.a as usize];
@@ -404,24 +426,25 @@ fn hash_code_h64<const CYCLIC: bool>(
                     h = mix64(mix64(h, 0), ef.h);
                 }
                 h = mix64(h, u64::from(n.b));
-                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.c, cur_row, entry_fp, node_h, dirty_map);
+                h = feed_child_h64::<CYCLIC>(h, &mut dirty, n.c, cur_row, entry_fp, node_h, gen_tag, dirty_map);
             }
             NAT => h = mix64(h, u64::from(n.a)),
             BIG | STR => h = mix64_bytes(h, strings[n.a as usize].as_bytes()),
             _ => h = mix64(h, u64::from(n.a)),
         }
-        let val = h | 1;
+        let val = h & HASH48_MASK;
         if CYCLIC && dirty {
             dirty_map.insert(id, val);
         } else {
-            node_h[idx] = val;
+            node_h[idx] = gen_tag | val;
         }
     }
     let out = node_h[root as usize];
-    if CYCLIC && out == 0 {
-        dirty_map.get(root).expect("root hashed")
+    if (out & !HASH48_MASK) == gen_tag {
+        out & HASH48_MASK
     } else {
-        out
+        debug_assert!(CYCLIC);
+        dirty_map.get(root).expect("root hashed")
     }
 }
 
@@ -502,14 +525,26 @@ impl DedupSnap {
             }
             row_tails[ri] = s as u32;
         }
-        // 4. Hash each row bottom-up using a single 8 B/node table (0 = unvisited, h|1 = final)
+        // 4. Hash each row bottom-up using a TLS generation-tagged 8 B/node table
         // plus a tiny per-row DirtyNodeMap for cyclic Induct/Ctor/Rec rows only.
         let mut row_h = vec![H128::default(); n_decls];
         let mut entry_h = vec![H128::default(); n_entries];
-        let mut node_h = vec![0u64; env.nodes.len()];
+        let (mut node_h, mut node_gen) = NODE_H_CACHE.with(|c| {
+            let mut slot = c.borrow_mut();
+            (std::mem::take(&mut slot.0), slot.1)
+        });
+        node_gen = node_gen.wrapping_add(1);
+        if node_gen == 0 {
+            node_h.fill(0);
+            node_gen = 1;
+        }
+        if node_h.len() < env.nodes.len() {
+            node_h.resize(env.nodes.len(), 0);
+        }
+        let gen_tag = u64::from(node_gen) << 48;
         let mut dirty_map = DirtyNodeMap::new();
         let mut row_slots = Vec::<u32>::with_capacity(8);
-        let mut stack = Vec::<u32>::with_capacity(64);
+        let mut stack = Vec::<(u32, crate::env::Node)>::with_capacity(64);
         for r in 0..n_decls {
             let mut cur = row_heads[r];
             if cur == SENTINEL {
@@ -546,9 +581,9 @@ impl DedupSnap {
                 if e.ty != SENTINEL {
                     rh.u32(1);
                     let th = if is_cyclic_row {
-                        hash_code_h64::<true>(&env, &level_h, e.ty, cur_row, &entry_fp, &mut node_h, &mut dirty_map, &mut stack)
+                        hash_code_h64::<true>(&env, &level_h, e.ty, cur_row, &entry_fp, &mut node_h, gen_tag, &mut dirty_map, &mut stack)
                     } else {
-                        hash_code_h64::<false>(&env, &level_h, e.ty, cur_row, &entry_fp, &mut node_h, &mut dirty_map, &mut stack)
+                        hash_code_h64::<false>(&env, &level_h, e.ty, cur_row, &entry_fp, &mut node_h, gen_tag, &mut dirty_map, &mut stack)
                     };
                     rh.mix(th);
                 } else {
@@ -557,9 +592,9 @@ impl DedupSnap {
                 if is_value_entry(e.kind()) && e.value != SENTINEL {
                     rh.u32(1);
                     let vh = if is_cyclic_row {
-                        hash_code_h64::<true>(&env, &level_h, e.value, cur_row, &entry_fp, &mut node_h, &mut dirty_map, &mut stack)
+                        hash_code_h64::<true>(&env, &level_h, e.value, cur_row, &entry_fp, &mut node_h, gen_tag, &mut dirty_map, &mut stack)
                     } else {
-                        hash_code_h64::<false>(&env, &level_h, e.value, cur_row, &entry_fp, &mut node_h, &mut dirty_map, &mut stack)
+                        hash_code_h64::<false>(&env, &level_h, e.value, cur_row, &entry_fp, &mut node_h, gen_tag, &mut dirty_map, &mut stack)
                     };
                     rh.mix(vh);
                 } else {
@@ -591,7 +626,7 @@ impl DedupSnap {
                         rh.u32(rec.major);
                         if rec.k_type != SENTINEL {
                             rh.u32(1);
-                            let kh = hash_code_h64::<true>(&env, &level_h, rec.k_type, cur_row, &entry_fp, &mut node_h, &mut dirty_map, &mut stack);
+                            let kh = hash_code_h64::<true>(&env, &level_h, rec.k_type, cur_row, &entry_fp, &mut node_h, gen_tag, &mut dirty_map, &mut stack);
                             rh.mix(kh);
                         } else {
                             rh.u32(0);
@@ -600,7 +635,7 @@ impl DedupSnap {
                         for rule in &rec.rules {
                             feed_slot_ref_h128(&mut rh, rule.ctor, self_row, &entry_fp);
                             rh.u32(rule.fields);
-                            let rhh = hash_code_h64::<true>(&env, &level_h, rule.rhs, cur_row, &entry_fp, &mut node_h, &mut dirty_map, &mut stack);
+                            let rhh = hash_code_h64::<true>(&env, &level_h, rule.rhs, cur_row, &entry_fp, &mut node_h, gen_tag, &mut dirty_map, &mut stack);
                             rh.mix(rhh);
                         }
                     }
@@ -616,6 +651,13 @@ impl DedupSnap {
                 entry_fp[s as usize].h = mix64(eh.0, eh.1);
             }
         }
+        NODE_H_CACHE.with(|c| {
+            let mut slot = c.borrow_mut();
+            if node_h.capacity() >= slot.0.capacity() {
+                slot.0 = node_h;
+                slot.1 = node_gen;
+            }
+        });
         let mut builtins_h = H128::new(0x500 + u64::from(meta.compat_lean4));
         for s in builtin_slots(&env) {
             if s == 0 {
@@ -924,8 +966,8 @@ fn codes_eq(
                 }
             }
             (Decoded::Node(ia), Decoded::Node(ib)) => {
-                let na = sa.env.nodes[ia as usize];
-                let nb = sb.env.nodes[ib as usize];
+                let na = sa.env.nodes[ia as usize].node;
+                let nb = sb.env.nodes[ib as usize].node;
                 if na.tag != nb.tag {
                     return false;
                 }
@@ -1254,29 +1296,32 @@ impl DedupCache {
         self.state.read().unwrap().stats
     }
 
-    fn probe_into(
+    fn probe_unresolved(
         &self,
         snap: &DedupSnap,
-        task_slots: &[u32],
+        unresolved_rows: &mut Vec<u32>,
+        unresolved_tasks: &mut Vec<u32>,
         sub_limit: u64,
         canon: &mut [u32],
         skip: &mut [bool],
     ) {
+        if unresolved_rows.is_empty() && unresolved_tasks.is_empty() {
+            return;
+        }
         let st = self.state.read().unwrap();
         let mut slots = Vec::with_capacity(8);
         let mut sa_buf = Vec::with_capacity(8);
         let mut sb_buf = Vec::with_capacity(8);
         let mut spill = Vec::with_capacity(16);
         let mut visited = PairSet::new();
-        // 1. Assign CanonIds for newly matched rows whose structure & transitive deps match.
-        for r in 0..snap.row_h.len() {
-            let head = snap.row_heads[r];
+        // 1. Only probe rows not yet matched in an earlier epoch.
+        unresolved_rows.retain(|&r| {
+            let head = snap.row_heads[r as usize];
             if head == SENTINEL || canon[head as usize] != 0 {
-                continue;
+                return false;
             }
-            let rh = snap.row_h[r];
-            let Some(cands) = st.rows.get(&rh) else {
-                continue;
+            let Some(cands) = st.rows.get(&snap.row_h[r as usize]) else {
+                return true;
             };
             let mut matched = None;
             for c in cands {
@@ -1287,7 +1332,7 @@ impl DedupCache {
                     c.row,
                     snap,
                     canon,
-                    r as u32,
+                    r,
                     &mut sa_buf,
                     &mut sb_buf,
                     &mut spill,
@@ -1298,25 +1343,27 @@ impl DedupCache {
                 }
             }
             if let Some(ids) = matched {
-                collect_row(snap, r as u32, &mut slots);
+                collect_row(snap, r, &mut slots);
                 for (&s, &cid) in slots.iter().zip(ids) {
                     canon[s as usize] = cid;
                 }
+                false
+            } else {
+                true
             }
-        }
-        // 2. Skip a task iff its row matched, all implicit builtins match verified CanonIds,
-        // and the recorded substitution cost fits this module's budget.
-        for &s in task_slots {
+        });
+        // 2. Only probe tasks not yet skipped.
+        unresolved_tasks.retain(|&s| {
             if skip[s as usize] {
-                continue;
+                return false;
             }
             let cid = canon[s as usize];
             if cid == 0 {
-                continue;
+                return true;
             }
             let key = snap.task_key(s);
             let Some(cands) = st.tasks.get(&key) else {
-                continue;
+                return true;
             };
             for c in cands {
                 if c.canon_id != cid || c.subs >= sub_limit {
@@ -1325,17 +1372,23 @@ impl DedupCache {
                 let (csnap, ccanon) = &st.snaps[c.snap_idx];
                 if builtins_canon_eq(csnap, ccanon, snap, canon) {
                     skip[s as usize] = true;
-                    break;
+                    return false;
                 }
             }
-        }
+            true
+        });
     }
 
+    #[cfg(test)]
     fn probe(&self, snap: &DedupSnap, task_slots: &[u32], sub_limit: u64) -> (Vec<u32>, Vec<bool>) {
         let mut canon = vec![0u32; snap.env.entries.len()];
         let mut skip = vec![false; snap.env.entries.len()];
         if self.epoch() != 0 {
-            self.probe_into(snap, task_slots, sub_limit, &mut canon, &mut skip);
+            let mut unresolved_rows: Vec<u32> = (0..snap.row_h.len() as u32)
+                .filter(|&r| snap.row_heads[r as usize] != SENTINEL)
+                .collect();
+            let mut unresolved_tasks = task_slots.to_vec();
+            self.probe_unresolved(snap, &mut unresolved_rows, &mut unresolved_tasks, sub_limit, &mut canon, &mut skip);
         }
         (canon, skip)
     }
@@ -1507,6 +1560,13 @@ impl Counts {
     }
 }
 
+struct ModuleDedupState {
+    canon: Vec<u32>,
+    skip: Vec<bool>,
+    unresolved_rows: Vec<u32>,
+    unresolved_tasks: Vec<u32>,
+}
+
 struct Module {
     env: Arc<SharedEnv>,
     base: CheckOutcome,
@@ -1516,9 +1576,8 @@ struct Module {
     published: AtomicBool,
     totals: Mutex<Total>,
     dedup_snap: Option<Arc<DedupSnap>>,
-    dedup_task_slots: Vec<u32>,
     dedup_epoch: AtomicU64,
-    dedup_state: Mutex<(Vec<u32>, Vec<bool>)>,
+    dedup_state: Mutex<ModuleDedupState>,
 }
 
 fn admit(view: &Input<'_>, budget: u32, config: CheckConfig) -> bool {
@@ -1541,6 +1600,11 @@ fn admit(view: &Input<'_>, budget: u32, config: CheckConfig) -> bool {
         && view.n_decls() > 0
 }
 
+std::thread_local! {
+    static EVAL_SCRATCH: std::cell::RefCell<(Vec<u32>, crate::term::EvalScratch)> =
+        std::cell::RefCell::new((Vec::new(), crate::term::EvalScratch::default()));
+}
+
 impl Module {
     fn prepare(
         view: &Input<'_>,
@@ -1559,15 +1623,47 @@ impl Module {
             lower::lower_with_options(view, budget, config, parallel, opts.compat_lean4, use_dedup)
                 .ok()?;
         let env = Arc::new(env);
-        let (dedup_snap, dedup_task_slots, dedup_epoch, dedup_state) =
+        let (dedup_snap, dedup_epoch, dedup_state) =
             if let (Some(cache), Some(meta)) = (dedup, meta) {
                 let ep = cache.epoch();
                 let snap = Arc::new(DedupSnap::build(Arc::clone(&env), meta));
-                let task_slots: Vec<u32> = env.tasks.iter().map(|t| t.id).collect();
-                let (canon, skip) = cache.probe(&snap, &task_slots, env.substitution_limit);
-                (Some(snap), task_slots, AtomicU64::new(ep), Mutex::new((canon, skip)))
+                let mut unresolved_rows: Vec<u32> = (0..snap.row_h.len() as u32)
+                    .filter(|&r| snap.row_heads[r as usize] != SENTINEL)
+                    .collect();
+                let mut unresolved_tasks: Vec<u32> = env.tasks.iter().map(|t| t.id).collect();
+                let mut canon = vec![0u32; snap.env.entries.len()];
+                let mut skip = vec![false; snap.env.entries.len()];
+                if ep != 0 {
+                    cache.probe_unresolved(
+                        &snap,
+                        &mut unresolved_rows,
+                        &mut unresolved_tasks,
+                        env.substitution_limit,
+                        &mut canon,
+                        &mut skip,
+                    );
+                }
+                (
+                    Some(snap),
+                    AtomicU64::new(ep),
+                    Mutex::new(ModuleDedupState {
+                        canon,
+                        skip,
+                        unresolved_rows,
+                        unresolved_tasks,
+                    }),
+                )
             } else {
-                (None, Vec::new(), AtomicU64::new(0), Mutex::new((Vec::new(), Vec::new())))
+                (
+                    None,
+                    AtomicU64::new(0),
+                    Mutex::new(ModuleDedupState {
+                        canon: Vec::new(),
+                        skip: Vec::new(),
+                        unresolved_rows: Vec::new(),
+                        unresolved_tasks: Vec::new(),
+                    }),
+                )
             };
         Some(Self {
             env,
@@ -1578,7 +1674,6 @@ impl Module {
             published: AtomicBool::new(false),
             totals: Mutex::default(),
             dedup_snap,
-            dedup_task_slots,
             dedup_epoch,
             dedup_state,
         })
@@ -1608,7 +1703,7 @@ impl Module {
             }
             (t.reused, t.fresh, t.skipped_exprs, std::mem::take(&mut t.task_subs))
         };
-        let canon = self.dedup_state.lock().unwrap().0.clone();
+        let canon = self.dedup_state.lock().unwrap().canon.clone();
         dedup.publish(Arc::clone(snap), canon, &task_subs, reused, fresh, skipped_exprs);
     }
 
@@ -1624,8 +1719,21 @@ impl Module {
         if i >= tasks.len() || self.declined.load(Relaxed) {
             return;
         }
-        let mut buf = vec![0; crate::term::UNIVERSE_WORDS];
-        let Ok(mut eval) = Eval::new(&self.env, &mut buf) else {
+        let is_large = self.env.nodes.len() > 32768;
+        let (scratch, mut buf) = EVAL_SCRATCH.with(|c| {
+            let mut slot = c.borrow_mut();
+            let b = std::mem::take(&mut slot.0);
+            let s = if is_large { std::mem::take(&mut slot.1) } else { crate::term::EvalScratch::default() };
+            (s, b)
+        });
+        if buf.len() < crate::term::UNIVERSE_WORDS {
+            buf.resize(crate::term::UNIVERSE_WORDS, 0);
+        }
+        let Ok(mut eval) = Eval::with_scratch(&self.env, &mut buf[..crate::term::UNIVERSE_WORDS], scratch) else {
+            EVAL_SCRATCH.with(|c| {
+                let mut slot = c.borrow_mut();
+                slot.0 = buf;
+            });
             self.declined.store(true, Relaxed);
             return;
         };
@@ -1645,24 +1753,27 @@ impl Module {
             if has_dedup {
                 if let (Some(cache), Some(snap)) = (dedup, self.dedup_snap.as_ref()) {
                     let cur = cache.epoch();
-                    if cur != self.dedup_epoch.load(Acquire) {
+                    if cur > self.dedup_epoch.load(Acquire) {
                         let mut ds = self.dedup_state.lock().unwrap();
-                        let (ref mut canon, ref mut skip) = *ds;
-                        cache.probe_into(
-                            snap,
-                            &self.dedup_task_slots,
-                            self.env.substitution_limit,
-                            canon,
-                            skip,
-                        );
-                        self.dedup_epoch.store(cur, Release);
-                        local_skip.resize(skip.len(), false);
-                        local_skip.copy_from_slice(skip);
+                        if cur > self.dedup_epoch.load(Relaxed) {
+                            let ds_ref = &mut *ds;
+                            cache.probe_unresolved(
+                                snap,
+                                &mut ds_ref.unresolved_rows,
+                                &mut ds_ref.unresolved_tasks,
+                                self.env.substitution_limit,
+                                &mut ds_ref.canon,
+                                &mut ds_ref.skip,
+                            );
+                            self.dedup_epoch.store(cur, Release);
+                        }
+                        local_skip.resize(ds.skip.len(), false);
+                        local_skip.copy_from_slice(&ds.skip);
                         local_epoch = cur;
                     } else if local_epoch != cur {
                         let ds = self.dedup_state.lock().unwrap();
-                        local_skip.resize(ds.1.len(), false);
-                        local_skip.copy_from_slice(&ds.1);
+                        local_skip.resize(ds.skip.len(), false);
+                        local_skip.copy_from_slice(&ds.skip);
                         local_epoch = cur;
                     }
                 }
@@ -1670,6 +1781,12 @@ impl Module {
             let mut need_reset = true;
             for task in &self.env.tasks[group.first..group.end] {
                 if self.declined.load(Relaxed) {
+                    let s = eval.into_scratch();
+                    EVAL_SCRATCH.with(|c| {
+                        let mut slot = c.borrow_mut();
+                        slot.0 = buf;
+                        if is_large { slot.1 = s; }
+                    });
                     return;
                 }
                 if has_dedup && local_skip.get(task.id as usize).copied().unwrap_or(false) {
@@ -1679,6 +1796,12 @@ impl Module {
                     continue;
                 }
                 if eval.declaration(task.id, need_reset).is_err() {
+                    let s = eval.into_scratch();
+                    EVAL_SCRATCH.with(|c| {
+                        let mut slot = c.borrow_mut();
+                        slot.0 = buf;
+                        if is_large { slot.1 = s; }
+                    });
                     self.declined.store(true, Relaxed);
                     return;
                 }
@@ -1710,6 +1833,12 @@ impl Module {
                 total.task_subs.extend(local_subs);
             }
         }
+        let s = eval.into_scratch();
+        EVAL_SCRATCH.with(|c| {
+            let mut slot = c.borrow_mut();
+            slot.0 = buf;
+            if is_large { slot.1 = s; }
+        });
         if let Some(cache) = dedup {
             self.try_publish(cache);
         }

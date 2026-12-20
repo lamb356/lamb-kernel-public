@@ -44,6 +44,15 @@ pub(crate) struct Meta {
 
 const _: () = assert!(std::mem::size_of::<Meta>() == 16);
 
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(32))]
+pub(crate) struct NodeMeta {
+    pub node: Node,
+    pub meta: Meta,
+}
+
+const _: () = assert!(std::mem::size_of::<NodeMeta>() == 32);
+
 impl Node {
     #[inline]
     pub fn new(tag:u8,a:u32,b:u32,c:u32) -> Self {
@@ -122,8 +131,7 @@ pub(crate) struct Group {
 pub(crate) struct SharedEnv {
     pub entries: Vec<Entry>,
     pub cases: Vec<crate::cases::Cases>,
-    pub nodes: Vec<Node>,
-    pub meta: Vec<Meta>,
+    pub nodes: Vec<NodeMeta>,
     pub live_done: usize,
     pub substitution_limit: u64,
     pub modes:Vec<u8>,
@@ -163,10 +171,10 @@ impl SharedEnv {
     pub fn entry(&self, id:u32) -> Entry { self.entries[id as usize] }
 
     #[inline]
-    pub fn node(&self, id:u32) -> Node { self.nodes[id as usize & (MAX_NODES-1)] }
+    pub fn node(&self, id:u32) -> Node { self.nodes[id as usize & (MAX_NODES-1)].node }
 
     #[inline]
-    pub fn meta(&self, id:u32) -> Meta { self.meta[id as usize & (MAX_NODES-1)] }
+    pub fn meta(&self, id:u32) -> Meta { self.nodes[id as usize & (MAX_NODES-1)].meta }
 
     #[inline]
     pub fn is_prop_result(&self, id:u32) -> bool {
@@ -176,7 +184,7 @@ impl SharedEnv {
 
     pub fn words(&self) -> usize {
         use std::mem::size_of_val;
-        let bytes=size_of_val(self.cases.as_slice())+self.cases.iter().map(|c|size_of_val(c.branches.as_ref())).sum::<usize>()+size_of_val(self.entries.as_slice())+size_of_val(self.nodes.as_slice())+size_of_val(self.meta.as_slice())
+        let bytes=size_of_val(self.cases.as_slice())+self.cases.iter().map(|c|size_of_val(c.branches.as_ref())).sum::<usize>()+size_of_val(self.entries.as_slice())+size_of_val(self.nodes.as_slice())
             +size_of_val(self.levels.as_slice())
             +size_of_val(self.ind.as_slice())+size_of_val(self.ctor.as_slice())
             +size_of_val(self.groups.as_slice())+size_of_val(self.rec.as_slice())+size_of_val(self.tasks.as_slice())
@@ -241,8 +249,7 @@ impl SharedEnv {
             }
             _ => {}
         }
-        self.nodes.push(n);
-        self.meta.push(m);
+        self.nodes.push(NodeMeta { node: n, meta: m });
         if self.live_done == id {self.live_done = id + 1;}
         Ok(id as u32)
     }
@@ -476,8 +483,7 @@ impl SharedEnv {
             // context and stack limits, including erased let binders.
             if depth>1024 {return Err(ErrorKind::StackOverflow);}
             meta.shape = latest | (depth << SCOPE_DEPTH_SHIFT);
-            self.nodes.push(node);
-            self.meta.push(meta);
+            self.nodes.push(NodeMeta { node, meta });
             scopes.push(Scope {names, weight});
         }
         self.live_done = self.nodes.len();
@@ -496,7 +502,7 @@ impl SharedEnv {
             for root in [entry.ty,entry.value] {
                 if root == SENTINEL {continue;}
                 let s = scopes[root as usize];
-                let latest = self.meta[root as usize].shape & SCOPE_LATEST_MASK;
+                let latest = self.nodes[root as usize].meta.shape & SCOPE_LATEST_MASK;
                 if latest > entry.row || s.names & !names != 0 || self.node(root).loose != 0 {
                     return Err(ErrorKind::UnknownConstant);
                 }
@@ -539,15 +545,15 @@ impl SharedEnv {
         let start=self.live_done;
         let len=self.nodes.len();
         for i in start..len {
-            let n=self.nodes[i];
+            let n=self.nodes[i].node;
             let open=if n.loose==0 || n.tag==VAR {0} else {
                 let mut count=1u32;
                 if matches!(n.tag,APP|PI|LAM|LET) {
-                    count=count.saturating_add(self.meta[n.a as usize].charge)
-                        .saturating_add(self.meta[n.b as usize].charge);
+                    count=count.saturating_add(self.nodes[n.a as usize].meta.charge)
+                        .saturating_add(self.nodes[n.b as usize].meta.charge);
                 }
                 if matches!(n.tag,PROJ|LET) {
-                    count=count.saturating_add(self.meta[n.c as usize].charge);
+                    count=count.saturating_add(self.nodes[n.c as usize].meta.charge);
                 }
                 count
             };
@@ -556,15 +562,15 @@ impl SharedEnv {
             let mask=if n.loose>=64 {u64::MAX} else {
                 match n.tag {
                     VAR => 1<<n.a,
-                    APP => self.meta[n.a as usize].free | self.meta[n.b as usize].free,
-                    LAM | PI => self.meta[n.a as usize].free | (self.meta[n.b as usize].free>>1),
-                    LET => self.meta[n.a as usize].free | self.meta[n.b as usize].free | (self.meta[n.c as usize].free>>1),
-                    PROJ => self.meta[n.c as usize].free,
+                    APP => self.nodes[n.a as usize].meta.free | self.nodes[n.b as usize].meta.free,
+                    LAM | PI => self.nodes[n.a as usize].meta.free | (self.nodes[n.b as usize].meta.free>>1),
+                    LET => self.nodes[n.a as usize].meta.free | self.nodes[n.b as usize].meta.free | (self.nodes[n.c as usize].meta.free>>1),
+                    PROJ => self.nodes[n.c as usize].meta.free,
                     _ => 0,
                 }
             };
-            self.meta[i].free=mask;
-            self.meta[i].charge=open;
+            self.nodes[i].meta.free=mask;
+            self.nodes[i].meta.charge=open;
         }
         self.live_done=len;
     }
@@ -589,7 +595,8 @@ impl SharedEnv {
                 seen[w]|=bit;
             }
         };
-        for n in &self.nodes[scanned..] {
+        for nm in &self.nodes[scanned..] {
+            let n = nm.node;
             match n.tag {
                 APP|PI|LAM => { mark(n.a); mark(n.b); }
                 LET => { mark(n.a); mark(n.b); mark(n.c); }
@@ -613,7 +620,7 @@ impl SharedEnv {
             let mut m=bits;
             while m!=0 {
                 let b=m.trailing_zeros() as usize;
-                self.nodes[(w<<6)+b].flags|=FLAG_MULTI;
+                self.nodes[(w<<6)+b].node.flags|=FLAG_MULTI;
                 m&=m-1;
             }
         }

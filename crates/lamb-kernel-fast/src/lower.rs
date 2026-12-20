@@ -388,7 +388,6 @@ fn graph(view:&Input<'_>,plan:&Plan)->Checked<Graph> {
     let scanned=view.n_exprs() as usize;
     let mut env=SharedEnv {
         nodes:Vec::with_capacity(scanned + plan.recursors.len()*128 + 256),
-        meta:Vec::with_capacity(scanned + plan.recursors.len()*128 + 256),
         lists:view.level_list_iter(0,view.n_level_lists()).collect(),
         params:view.name_list_iter(0,view.n_name_lists()).collect(),
         ..SharedEnv::default()
@@ -399,36 +398,95 @@ fn graph(view:&Input<'_>,plan:&Plan)->Checked<Graph> {
 
 const ARENA_CACHE_CAP: usize = 4 << 20;
 
-std::thread_local! {
-    static ARENA_CACHE: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+#[derive(Default)]
+struct CachedArena {
+    buf: Vec<u32>,
+    dirty_cap: usize,
+    dirty_peak: usize,
 }
 
-struct ArenaGuard(Vec<u32>);
+std::thread_local! {
+    static ARENA_CACHE: std::cell::RefCell<CachedArena> = const {
+        std::cell::RefCell::new(CachedArena { buf: Vec::new(), dirty_cap: 0, dirty_peak: 0 })
+    };
+}
+
+struct ArenaGuard {
+    buf: Vec<u32>,
+    dirty_cap: usize,
+    dirty_peak: usize,
+}
 
 impl ArenaGuard {
-    fn take(cap: usize) -> Self {
-        let mut buf = ARENA_CACHE.with(|c| c.borrow_mut().split_off(0));
-        if buf.is_empty() {
-            // Fresh vec![0; cap] uses OS zero pages via calloc rather than eager memset.
-            buf = vec![0; cap];
-        } else if buf.len() < cap {
-            buf.fill(0);
-            buf.resize(cap, 0);
-        } else {
-            buf[..cap].fill(0);
+    #[inline]
+    fn clear_dirty(&mut self) {
+        let len = self.buf.len();
+        let dc = self.dirty_cap.min(len);
+        let dp = self.dirty_peak.min(dc);
+        if dp == 0 {
+            return;
         }
-        Self(buf)
+        if dp.saturating_mul(2) >= dc {
+            self.buf[..dc].fill(0);
+        } else {
+            self.buf[..dp].fill(0);
+            self.buf[dc - dp..dc].fill(0);
+        }
+        self.dirty_cap = 0;
+        self.dirty_peak = 0;
+    }
+
+    fn take(cap: usize) -> Self {
+        let cached = ARENA_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        let mut g = Self {
+            buf: cached.buf,
+            dirty_cap: cached.dirty_cap,
+            dirty_peak: cached.dirty_peak,
+        };
+        if g.buf.is_empty() {
+            // Fresh vec![0; cap] uses OS zero pages via calloc rather than eager memset.
+            g.buf = vec![0; cap];
+            g.dirty_cap = 0;
+            g.dirty_peak = 0;
+        } else {
+            g.clear_dirty();
+            if g.buf.len() < cap {
+                g.buf.resize(cap, 0);
+            }
+        }
+        g.dirty_cap = cap;
+        g.dirty_peak = cap;
+        g
+    }
+
+    fn grow(&mut self, cap: usize) {
+        self.clear_dirty();
+        if self.buf.len() < cap {
+            self.buf.resize(cap, 0);
+        }
+        self.dirty_cap = cap;
+        self.dirty_peak = cap;
+    }
+
+    #[inline]
+    fn record_usage(&mut self, cap: usize, peak: u32) {
+        self.dirty_cap = cap;
+        self.dirty_peak = (peak as usize).min(cap);
     }
 }
 
 impl Drop for ArenaGuard {
     fn drop(&mut self) {
-        if self.0.capacity() <= ARENA_CACHE_CAP {
-            let mut buf = std::mem::take(&mut self.0);
+        if self.buf.capacity() <= ARENA_CACHE_CAP {
+            let mut next = CachedArena {
+                buf: std::mem::take(&mut self.buf),
+                dirty_cap: self.dirty_cap,
+                dirty_peak: self.dirty_peak,
+            };
             ARENA_CACHE.with(|c| {
                 let mut slot = c.borrow_mut();
-                if buf.capacity() >= slot.capacity() {
-                    std::mem::swap(&mut *slot, &mut buf);
+                if next.buf.capacity() >= slot.buf.capacity() {
+                    std::mem::swap(&mut *slot, &mut next);
                 }
             });
         }
@@ -467,18 +525,13 @@ pub(crate) fn lower_with_options(
     let mut cap = scalar_cap(view, &plan, budget);
     let mut arena = ArenaGuard::take(cap as usize);
     let ks_memo = CheckConfig{memo_pow2:config.memo_pow2.min(11)};
-    let mut ks = match KernelState::new(&mut arena.0[..cap as usize], ks_memo, view.n_names(), view.n_levels(),
+    let mut ks = match KernelState::new(&mut arena.buf[..cap as usize], ks_memo, view.n_names(), view.n_levels(),
                                         plan.expr_count, sub.n_decls()) {
         Ok(ks) => ks,
         Err(ErrorKind::ArenaOom) if cap < budget => {
             cap = budget;
-            if arena.0.len() < cap as usize {
-                arena.0.fill(0);
-                arena.0.resize(cap as usize, 0);
-            } else {
-                arena.0[..cap as usize].fill(0);
-            }
-            KernelState::new(&mut arena.0[..cap as usize], ks_memo, view.n_names(), view.n_levels(),
+            arena.grow(cap as usize);
+            KernelState::new(&mut arena.buf[..cap as usize], ks_memo, view.n_names(), view.n_levels(),
                              plan.expr_count, sub.n_decls())?
         }
         Err(e) => return Err(e),
@@ -495,15 +548,12 @@ pub(crate) fn lower_with_options(
         Ok((built, res))
     })?;
     if sel_res == Err(ErrorKind::ArenaOom) && cap < budget {
+        let peak = ks.arena.peak();
         drop(ks);
+        arena.record_usage(cap as usize, peak);
         cap = budget;
-        if arena.0.len() < cap as usize {
-            arena.0.fill(0);
-            arena.0.resize(cap as usize, 0);
-        } else {
-            arena.0[..cap as usize].fill(0);
-        }
-        ks = KernelState::new(&mut arena.0[..cap as usize], ks_memo, view.n_names(), view.n_levels(),
+        arena.grow(cap as usize);
+        ks = KernelState::new(&mut arena.buf[..cap as usize], ks_memo, view.n_names(), view.n_levels(),
                               plan.expr_count, sub.n_decls())?;
         crate::decls::selected(&mut ks, &sub,&plan.scalar)?;
     } else {
@@ -669,18 +719,25 @@ pub(crate) fn lower_with_options(
             }
         }
     }
+    let ks_peak = ks.arena.peak();
+    let ks_exprs = ks.exprs_visited;
+    let defeq_m = (ks.defeq_memo.hits, ks.defeq_memo.misses, ks.defeq_memo.evictions);
+    let whnf_m = (ks.whnf_memo.hits, ks.whnf_memo.misses, ks.whnf_memo.evictions);
+    let infer_m = (ks.infer_memo.hits, ks.infer_memo.misses, ks.infer_memo.evictions);
+    drop(ks);
+    arena.record_usage(cap as usize, ks_peak);
     env.live_variables();
     env.templates();
     env.mark_non_prop_with(seen, multi, scanned);
     env.encode();
     #[cfg(feature="trace")] eprintln!("lower: {:?} {} tasks, {} nodes",clock.elapsed(),env.tasks.len(),env.nodes.len());
     let o = CheckOutcome {
-        accepted:true, arena_words_budget:budget, arena_words_peak:ks.arena.peak(), decls_checked:view.n_decls(),
-        exprs_visited:ks.exprs_visited, error_kind:None, ir_error:None, first_error_decl_idx:None,
+        accepted:true, arena_words_budget:budget, arena_words_peak:ks_peak, decls_checked:view.n_decls(),
+        exprs_visited:ks_exprs, error_kind:None, ir_error:None, first_error_decl_idx:None,
         first_error_name_idx:None, has_sorry_ax:env.sorry, memo_pow2:config.memo_pow2,
-        memo_hits:ks.defeq_memo.hits, memo_misses:ks.defeq_memo.misses, memo_evictions:ks.defeq_memo.evictions,
-        whnf_hits:ks.whnf_memo.hits, whnf_misses:ks.whnf_memo.misses, whnf_evictions:ks.whnf_memo.evictions,
-        infer_hits:ks.infer_memo.hits, infer_misses:ks.infer_memo.misses, infer_evictions:ks.infer_memo.evictions,
+        memo_hits:defeq_m.0, memo_misses:defeq_m.1, memo_evictions:defeq_m.2,
+        whnf_hits:whnf_m.0, whnf_misses:whnf_m.1, whnf_evictions:whnf_m.2,
+        infer_hits:infer_m.0, infer_misses:infer_m.1, infer_evictions:infer_m.2,
         used_axioms_count:env.axioms.len() as u32
     };
     Ok((env,o,dedup_meta))

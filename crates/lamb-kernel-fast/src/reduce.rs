@@ -515,7 +515,7 @@ mod tests {
         env.templates();
         env.mark_non_prop();
         env.encode();
-        let root=env.nodes.last().unwrap();
+        let root=&env.nodes.last().unwrap().node;
         let mut buf=vec![0;crate::term::UNIVERSE_WORDS];
         let mut eval=Eval::new(&env,&mut buf).unwrap();
         eval.start(1,true).unwrap();

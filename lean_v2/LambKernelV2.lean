@@ -5,4 +5,9 @@ import LambKernelV2.Proofs.Closures
 import LambKernelV2.Proofs.Caches
 import LambKernelV2.Proofs.ParallelEnv
 import LambKernelV2.Proofs.RustRefinement
+import LambKernelV2.Specs.V6Specs
+import LambKernelV2.Proofs.V6Proofs
+import LambKernelV2.CertKernel
+import LambKernelV2.CertProofs
 import LambKernelV2.Guarantee
+import LambKernelV2.V6Guarantee

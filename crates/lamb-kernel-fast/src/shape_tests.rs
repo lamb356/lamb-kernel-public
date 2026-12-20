@@ -17,7 +17,7 @@ enum Symbol {
 }
 
 fn expand(env: &SharedEnv, id: u32, depth: u32, out: &mut Vec<Symbol>, slots: &mut Vec<u32>) {
-    let n = env.nodes[id as usize];
+    let n = env.nodes[id as usize].node;
     match n.tag {
         VAR if n.a < depth => out.push(Symbol::Bound(n.a)),
         VAR => {
@@ -52,10 +52,10 @@ fn expand(env: &SharedEnv, id: u32, depth: u32, out: &mut Vec<Symbol>, slots: &m
 fn check(env: &mut SharedEnv) {
     env.live_variables();
     env.templates();
-    assert!(env.meta.iter().all(|m| m.shape < env.nodes.len() as u32));
+    assert!(env.nodes.iter().all(|m| m.meta.shape < env.nodes.len() as u32));
     let mut forms = Vec::new();
-    for (i, n) in env.nodes.iter().enumerate() {
-        let m = env.meta[i];
+    for (i, nm) in env.nodes.iter().enumerate() {
+        let (n, m) = (nm.node, nm.meta);
         let (mut term, mut slots) = (Vec::new(), Vec::new());
         expand(env, i as u32, 0, &mut term, &mut slots);
         slots.sort_unstable();
@@ -77,7 +77,7 @@ fn check(env: &mut SharedEnv) {
         }
         forms.push((slots.len(), term));
         assert!(rep <= i, "forward representative {i} -> {rep}");
-        assert_eq!(env.meta[rep].shape as usize, rep);
+        assert_eq!(env.nodes[rep].meta.shape as usize, rep);
         assert_eq!(forms[i], forms[rep], "unsound alias {i} -> {rep}");
     }
 }
@@ -104,8 +104,7 @@ fn ordered_support_matches_expansion_for_small_open_terms() {
         let shared = env
             .nodes
             .iter()
-            .enumerate()
-            .any(|(i, n)| n.tag == tag && env.meta[i].free != env.meta[env.meta[i].shape as usize].free);
+            .any(|nm| nm.node.tag == tag && nm.meta.free != env.nodes[nm.meta.shape as usize].meta.free);
         assert!(shared, "no sharing across distinct supports for tag {tag}");
     }
 }
@@ -120,8 +119,8 @@ fn nested_binders_distinguish_capture_from_weakening() {
     let [p, q, r] =
         [(x, tight), (a, weak), (x, captured)].map(|(ty, body)| add(&mut env, PI, ty, body));
     check(&mut env);
-    assert_eq!(env.meta[p as usize].shape, env.meta[q as usize].shape);
-    assert_ne!(env.meta[p as usize].shape, env.meta[r as usize].shape);
+    assert_eq!(env.nodes[p as usize].meta.shape, env.nodes[q as usize].meta.shape);
+    assert_ne!(env.nodes[p as usize].meta.shape, env.nodes[r as usize].meta.shape);
 }
 
 #[test]
@@ -148,7 +147,7 @@ fn let_and_projection_payloads_survive_sharing_in_parents() {
     }
     check(&mut env);
     for [p, q] in pairs {
-        assert_eq!(env.meta[p as usize].shape, env.meta[q as usize].shape);
+        assert_eq!(env.nodes[p as usize].meta.shape, env.nodes[q as usize].meta.shape);
     }
 }
 
@@ -166,8 +165,8 @@ fn colliding_keys_with_identical_masks_remain_distinct() {
     add(&mut env, APP, q, l);
     let [retry, weak] = [y, z].map(|v| add(&mut env, APP, v, v));
     check(&mut env);
-    assert_ne!(env.meta[first as usize].shape, env.meta[other as usize].shape);
-    assert_eq!(env.meta[retry as usize].shape, env.meta[weak as usize].shape);
+    assert_ne!(env.nodes[first as usize].meta.shape, env.nodes[other as usize].meta.shape);
+    assert_eq!(env.nodes[retry as usize].meta.shape, env.nodes[weak as usize].meta.shape);
 }
 
 #[test]
@@ -187,11 +186,11 @@ fn saturation_survives_shifts_and_preserves_slot_positions() {
     // masks are both dense, so the two arguments select different slots.
     let [lo, mid, hi] = [x, y, top].map(|v| add(&mut env, APP, shifted, v));
     check(&mut env);
-    assert_eq!(env.meta[top as usize].free, 1 << 62);
-    assert_eq!(env.meta[inner as usize].free, u64::MAX);
+    assert_eq!(env.nodes[top as usize].meta.free, 1 << 62);
+    assert_eq!(env.nodes[inner as usize].meta.free, u64::MAX);
     for id in [outer, shifted, local, proj, lo, mid, hi] {
-        assert_eq!(env.meta[id as usize].free, u64::MAX >> 1);
+        assert_eq!(env.nodes[id as usize].meta.free, u64::MAX >> 1);
     }
-    assert_ne!(env.meta[lo as usize].shape, env.meta[mid as usize].shape);
-    assert_ne!(env.meta[lo as usize].shape, env.meta[hi as usize].shape);
+    assert_ne!(env.nodes[lo as usize].meta.shape, env.nodes[mid as usize].meta.shape);
+    assert_ne!(env.nodes[lo as usize].meta.shape, env.nodes[hi as usize].meta.shape);
 }
