@@ -153,7 +153,8 @@ pub(crate) struct Unary {
 
 impl Unary {
     const MODE:u64=1<<48;
-    const NEXT:u64=1<<49;
+    const NO_NAT_ADD:u64=1<<49;
+    const NEXT:u64=1<<50;
 
     pub fn new(power:u32)->Self {
         let n=1usize<<power.saturating_sub(1);
@@ -170,15 +171,21 @@ impl Unary {
     }
 
     #[inline(always)]
-    fn address(&self,t:Term,mode:bool)->(u64,u64) {
-        let key=t.bits()|(u64::from(mode)<<48);
+    fn address_ex(&self,t:Term,mode:bool,no_nat_add:bool)->(u64,u64) {
+        let key=t.bits()|(if mode {Self::MODE} else {0})|(if no_nat_add {Self::NO_NAT_ADD} else {0});
         (key|self.epoch,key.wrapping_mul(0x9e3779b185ebca87).rotate_right(19))
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
     pub fn get(&mut self,t:Term,mode:bool)->Option<Term> {
+        self.get_ex(t,mode,false)
+    }
+
+    #[inline(always)]
+    pub fn get_ex(&mut self,t:Term,mode:bool,no_nat_add:bool)->Option<Term> {
         if t.ctx<1<<16 {
-            let (key,hash)=self.address(t,mode);
+            let (key,hash)=self.address_ex(t,mode,no_nat_add);
             let set=&self.sets[(hash>>32) as usize & self.mask].0;
             let [e0,e1,e2,e3]=*set;
             let mut hit=false;
@@ -194,9 +201,15 @@ impl Unary {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn put(&mut self,t:Term,mode:bool,result:Term) {
+        self.put_ex(t,mode,false,result);
+    }
+
+    #[inline]
+    pub fn put_ex(&mut self,t:Term,mode:bool,no_nat_add:bool,result:Term) {
         if t.ctx>=1<<16 {return;}
-        let (key,hash)=self.address(t,mode);
+        let (key,hash)=self.address_ex(t,mode,no_nat_add);
         let epoch=self.epoch;
         let set=&mut self.sets[(hash>>32) as usize & self.mask].0;
         let mut free=usize::MAX;

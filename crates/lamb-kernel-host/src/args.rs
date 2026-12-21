@@ -30,6 +30,14 @@ impl Compat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HashMode {
+    #[default]
+    Auto,
+    Tree,
+    Linear,
+}
+
 pub struct Args<'a> {
     pub paths: Vec<&'a str>,
     pub format: Format,
@@ -47,10 +55,13 @@ pub struct Args<'a> {
     pub out_json: Option<&'a str>,
     pub check: bool,
     pub no_hash: bool,
+    pub hash_mode: HashMode,
     pub dedup: bool,
     pub cache_dir: Option<&'a str>,
     pub decl_cache_dir: Option<&'a str>,
     pub emit_cert: Option<&'a str>,
+    pub emit_cert_v2: Option<&'a str>,
+    pub emit_cert_v3: Option<&'a str>,
     pub socket: Option<&'a str>,
     pub stdio: bool,
     pub preload_modules: Vec<&'a str>,
@@ -76,10 +87,13 @@ impl Default for Args<'_> {
             out_json: None,
             check: false,
             no_hash: false,
+            hash_mode: HashMode::Auto,
             dedup: false,
             cache_dir: None,
             decl_cache_dir: None,
             emit_cert: None,
+            emit_cert_v2: None,
+            emit_cert_v3: None,
             socket: None,
             stdio: false,
             preload_modules: Vec::new(),
@@ -149,7 +163,18 @@ impl<'a> Args<'a> {
                         }
                     }
                 }
-                "--no-hash" if cmd != "olean" && cmd != "serve" => self.no_hash = true,
+                "--no-hash" if cmd != "serve" => self.no_hash = true,
+                "--hash" if cmd == "check" || cmd == "batch" || cmd == "serve" => {
+                    self.hash_mode = match value(key)? {
+                        "tree" => HashMode::Tree,
+                        "linear" => HashMode::Linear,
+                        v => {
+                            return Err(cli(format!(
+                                "invalid --hash '{v}', expected tree|linear"
+                            )))
+                        }
+                    }
+                }
                 "--dedup" if cmd == "batch" => self.dedup = true,
                 "--cache-dir" if cmd == "check" || cmd == "batch" => {
                     self.cache_dir = Some(value(key)?)
@@ -158,6 +183,12 @@ impl<'a> Args<'a> {
                     self.decl_cache_dir = Some(value(key)?)
                 }
                 "--emit-cert" if cmd == "check" => self.emit_cert = Some(value(key)?),
+                "--emit-cert-v2" if cmd == "check" || cmd == "olean" => {
+                    self.emit_cert_v2 = Some(value(key)?)
+                }
+                "--emit-cert-v3" if cmd == "check" || cmd == "olean" => {
+                    self.emit_cert_v3 = Some(value(key)?)
+                }
                 "--socket" if cmd == "serve" => self.socket = Some(value(key)?),
                 "--stdio" if cmd == "serve" => self.stdio = true,
                 "--preload-module" if cmd == "serve" => {
@@ -241,10 +272,10 @@ impl<'a> Args<'a> {
             }
         }
         match cmd {
-            "check" if self.paths.is_empty() => Err(cli("usage: lamb-kernel check <ir_path> [--format auto|bin|json] [--arena-words N] [--memo-pow2 K] [--preset NAME] [--knob K=V] [--perf-out PATH] [--jobs 1|4|8|12|16|auto] [--no-hash] [--cache-dir PATH] [--decl-cache-dir PATH] [--emit-cert PATH] [--compat v1|lean4]")),
-            "batch" if self.paths.is_empty() => Err(cli("usage: lamb-kernel batch <ir_path>... [--format auto|bin|json] [--arena-words N] [--memo-pow2 K] [--repeat N] [--warmup N] [--out-perf PATH] [--jobs 1|4|8|12|16|auto] [--no-hash] [--dedup] [--cache-dir PATH] [--decl-cache-dir PATH] [--compat v1|lean4]")),
-            "olean" if self.module.is_none() => Err(cli("usage: lamb-kernel olean --module <MOD> [--search-path <P1:P2>] [--sysroot <DIR>] [--mode slice|full] [--out-lkir PATH] [--out-json PATH] [--check] [--arena-words N] [--memo-pow2 K] [--perf-out PATH] [--jobs 1|4|8|12|16|auto] [--compat v1|lean4]")),
-            "serve" if self.socket.is_none() == !self.stdio => Err(cli("usage: lamb-kernel serve (--socket PATH | --stdio) [--preload-module NAME]... [--sysroot DIR] [--search-path P1:P2] [--decl-cache-dir PATH] [--compat v1|lean4] [--jobs N] [--arena-words N] [--memo-pow2 K]")),
+            "check" if self.paths.is_empty() => Err(cli("usage: lamb-kernel check <ir_path> [--format auto|bin|json] [--arena-words N] [--memo-pow2 K] [--preset NAME] [--knob K=V] [--perf-out PATH] [--jobs 1|4|8|12|16|auto] [--no-hash] [--hash tree|linear] [--cache-dir PATH] [--decl-cache-dir PATH] [--emit-cert PATH] [--emit-cert-v2 PATH] [--emit-cert-v3 PATH] [--compat v1|lean4]")),
+            "batch" if self.paths.is_empty() => Err(cli("usage: lamb-kernel batch <ir_path>... [--format auto|bin|json] [--arena-words N] [--memo-pow2 K] [--repeat N] [--warmup N] [--out-perf PATH] [--jobs 1|4|8|12|16|auto] [--no-hash] [--hash tree|linear] [--dedup] [--cache-dir PATH] [--decl-cache-dir PATH] [--compat v1|lean4]")),
+            "olean" if self.module.is_none() => Err(cli("usage: lamb-kernel olean --module <MOD> [--search-path <P1:P2>] [--sysroot <DIR>] [--mode slice|full] [--out-lkir PATH] [--out-json PATH] [--check] [--no-hash] [--emit-cert-v2 PATH] [--emit-cert-v3 PATH] [--arena-words N] [--memo-pow2 K] [--perf-out PATH] [--jobs 1|4|8|12|16|auto] [--compat v1|lean4]")),
+            "serve" if self.socket.is_none() == !self.stdio => Err(cli("usage: lamb-kernel serve (--socket PATH | --stdio) [--preload-module NAME]... [--sysroot DIR] [--search-path P1:P2] [--decl-cache-dir PATH] [--hash tree|linear] [--compat v1|lean4] [--jobs N] [--arena-words N] [--memo-pow2 K]")),
             _ => Ok(()),
         }
     }

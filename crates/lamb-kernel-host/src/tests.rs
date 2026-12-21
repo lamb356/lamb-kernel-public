@@ -169,7 +169,12 @@ fn no_hash_skips_digest_and_emits_null_ir_sha256() {
 
     let mut olean_args = Args::default();
     let oargv = ["--module", "Foo", "--no-hash"].map(String::from);
-    assert_eq!(olean_args.parse("olean", &oargv).unwrap_err().0, "cli_error");
+    olean_args.parse("olean", &oargv).unwrap();
+    assert!(olean_args.no_hash);
+
+    let mut serve_args = Args::default();
+    let sargv = ["--stdio", "--no-hash"].map(String::from);
+    assert_eq!(serve_args.parse("serve", &sargv).unwrap_err().0, "cli_error");
 
     let bin = fixture("A");
     let view = validate(&bin).unwrap();
@@ -746,11 +751,17 @@ fn decl_cache_merkle_partial_hit_invalidation_and_fail_closed() {
         let p = entry.unwrap().path();
         if p.extension().is_some_and(|e| e == "bin") {
             let mut raw = fs::read(&p).unwrap();
-            if raw.len() > 140 {
-                // Flip a byte inside the first record's payload.
-                raw[12] ^= 0xff;
+            let mut off = 0usize;
+            while off + 8 + 116 + 32 <= raw.len() {
+                if &raw[off..off + 4] == b"LDCR" {
+                    // Flip a byte inside every record's payload without updating SHA-256 trailer.
+                    raw[off + 12] ^= 0xff;
+                    corrupted_any = true;
+                }
+                off += 8 + 116 + 32;
+            }
+            if corrupted_any {
                 fs::write(&p, &raw).unwrap();
-                corrupted_any = true;
             }
         }
     }
@@ -929,4 +940,536 @@ fn serve_cli_validation_and_state_roundtrip() {
     let (bye, stop) = state.handle_line(r#"{"op":"stop"}"#);
     assert!(stop);
     assert_eq!(bye["ok"], true);
+}
+
+#[test]
+fn tree_sha256_determinism_tamper_and_hash_mode_parity() {
+    let mut big = vec![0x5Au8; 1024 * 1024 + 37];
+    for (i, b) in big.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31) ^ (i >> 9)) as u8;
+    }
+    let (h1, lin1) = crate::decl_cache::compute_tree_sha_bytes(&big, 1);
+    let (h4, lin4) = crate::decl_cache::compute_tree_sha_bytes(&big, 4);
+    let (h8, lin8) = crate::decl_cache::compute_tree_sha_bytes(&big, 8);
+    assert_eq!(h1, h4);
+    assert_eq!(h4, h8);
+    assert!(lin1.is_none() && lin4.is_none() && lin8.is_none());
+
+    // Single-bit flip anywhere changes tree_sha256.
+    let last = big.len() - 1;
+    big[last] ^= 0x01;
+    let (h_tamper, _) = crate::decl_cache::compute_tree_sha_bytes(&big, 8);
+    assert_ne!(h_tamper, h1);
+    big[last] ^= 0x01;
+    big[512 * 1024] ^= 0x80;
+    let (h_mid, _) = crate::decl_cache::compute_tree_sha_bytes(&big, 4);
+    assert_ne!(h_mid, h1);
+
+    // CLI `--hash tree|linear` validation + parity on small file.
+    let mut a = Args::default();
+    let argv_a = ["x.lkir", "--hash", "tree"].map(String::from);
+    a.parse("check", &argv_a).unwrap();
+    assert_eq!(a.hash_mode, crate::args::HashMode::Tree);
+    let mut b = Args::default();
+    let argv_b = ["x.lkir", "--hash", "linear"].map(String::from);
+    b.parse("check", &argv_b).unwrap();
+    assert_eq!(b.hash_mode, crate::args::HashMode::Linear);
+    let mut bad = Args::default();
+    assert_eq!(bad.parse("check", &["x.lkir", "--hash", "blake3"].map(String::from)).unwrap_err().0, "cli_error");
+
+    let dir = format!(
+        "{}/lamb-hashmode-unit-{}-{}",
+        std::env::temp_dir().display(),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let path = format!("{dir}.lkir");
+    let bin = decl_cache_fixture("7", "5");
+    fs::write(&path, &bin).unwrap();
+    let mut store = crate::decl_cache::DeclCacheStore::open(&dir).unwrap();
+    store.enable_resident_delta();
+    let mut worker = Worker::new(1);
+    let tree_args = Args {
+        hash_mode: crate::args::HashMode::Tree,
+        ..Args::default()
+    };
+    let (oc_t, _, sha_t, _, st_t) = store.check_file(&path, Format::Bin, &tree_args, &mut worker).unwrap();
+    assert!(oc_t.accepted);
+    assert!(sha_t.is_none());
+    assert_eq!(st_t.hash_mode, Some("tree"));
+    assert!(st_t.tree_sha256.is_some());
+
+    // Switching to `--hash linear` misses `has_ir_sha=false` manifest and computes exact linear SHA-256.
+    let lin_args = Args {
+        hash_mode: crate::args::HashMode::Linear,
+        ..Args::default()
+    };
+    let (oc_l, _, sha_l, _, st_l) = store.check_file(&path, Format::Bin, &lin_args, &mut worker).unwrap();
+    assert!(oc_l.accepted);
+    assert_eq!(sha_l.as_deref(), Some(digest(&bin).as_str()));
+    assert_eq!(st_l.hash_mode, Some("linear"));
+    assert_eq!(st_l.tree_sha256, st_t.tree_sha256);
+
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn verify_cert_v2_structure(text: &str) -> (usize, usize, usize, usize, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let hdr: Vec<&str> = lines[0].split_whitespace().collect();
+    assert_eq!(hdr[0], "LAMBCERT2");
+    assert_eq!(hdr.len(), 11, "bad LAMBCERT2 header: {}", lines[0]);
+    let n_names: usize = hdr[3].parse().unwrap();
+    let n_levels: usize = hdr[4].parse().unwrap();
+    let n_exprs: usize = hdr[5].parse().unwrap();
+    let n_decls: usize = hdr[6].parse().unwrap();
+    let n_steps: usize = hdr[7].parse().unwrap();
+    let n_eqs: usize = hdr[8].parse().unwrap();
+    let n_prim: usize = hdr[9].parse().unwrap();
+    let n_ciq: usize = hdr[10].parse().unwrap();
+    let expected = 1 + n_names + n_levels + n_exprs + n_steps + n_eqs + n_decls + 1;
+    assert_eq!(lines.len(), expected);
+    assert_eq!(lines[lines.len() - 1], format!("END {expected}"));
+    let mut off = 1 + n_names + n_levels + n_exprs;
+    let mut ciq_seen = 0usize;
+    for (idx, l) in lines[off..off + n_steps].iter().enumerate() {
+        let tok: Vec<&str> = l.split_whitespace().collect();
+        assert_eq!(tok[0], "ST");
+        match tok[1] {
+            "PJ" => {
+                assert_eq!(tok.len(), 7, "bad ST PJ: {l}");
+                assert!(tok[4].parse::<usize>().unwrap() < idx);
+                assert!(tok[5].parse::<usize>().unwrap() < n_eqs);
+                assert!(tok[6].parse::<usize>().unwrap() < idx);
+                ciq_seen += 1;
+            }
+            "BV" | "SO" | "CN" | "AP" | "LM" | "PI" | "LT" | "CV" | "PR" => {}
+            other => panic!("unexpected v2 ST opcode {other}"),
+        }
+    }
+    off += n_steps;
+    for l in &lines[off..off + n_eqs] {
+        let tok: Vec<&str> = l.split_whitespace().collect();
+        assert_eq!(tok[0], "EQ");
+        match tok[1] {
+            "IO" | "QR" | "PRJ" => ciq_seen += 1,
+            "RF" | "SY" | "TR" | "SL" | "CL" | "BT" | "ZT" | "DL" | "DC"
+            | "EL" | "ER" | "CA" | "CLM" | "CPI" | "CLT" | "PF" | "PR" => {}
+            other => panic!("unexpected v2 EQ opcode {other}"),
+        }
+    }
+    off += n_eqs;
+    for l in &lines[off..off + n_decls] {
+        let tok: Vec<&str> = l.split_whitespace().collect();
+        assert_eq!(tok[0], "D");
+        if matches!(tok[1], "IN" | "QT") {
+            ciq_seen += 1;
+        }
+    }
+    assert_eq!(ciq_seen, n_ciq);
+    (n_decls, n_steps, n_eqs, n_prim, n_ciq)
+}
+
+#[test]
+fn emit_cert_v2_ciq_induct_proj_and_iota() {
+    // Declare single-ctor Prop structure `MyAnd (A B : Prop) : Prop | intro : A -> B -> MyAnd A B`,
+    // then construct a value and project field 0 (triggers D IN, ST PJ, EQ PRJ, and iota via rec).
+    let src = r#"{
+        "schema":"lamb_lean_ir_v1",
+        "names":[
+            {"k":"anon"},
+            {"k":"str","p":0,"s":"MyAnd"},
+            {"k":"str","p":1,"s":"intro"},
+            {"k":"str","p":0,"s":"P"},
+            {"k":"str","p":0,"s":"Q"},
+            {"k":"str","p":0,"s":"hp"},
+            {"k":"str","p":0,"s":"hq"},
+            {"k":"str","p":0,"s":"pair_pq"},
+            {"k":"str","p":0,"s":"fst_pq"}
+        ],
+        "levels":[{"k":"zero"}],
+        "exprs":[
+            {"k":"sort","l":0},
+            {"k":"bvar","i":0},
+            {"k":"bvar","i":1},
+            {"k":"bvar","i":2},
+            {"k":"bvar","i":3},
+            {"k":"forall","name":0,"bi":"default","ty":0,"body":0},
+            {"k":"forall","name":0,"bi":"default","ty":0,"body":5},
+            {"k":"const","name":1,"ls":[]},
+            {"k":"app","fn":7,"arg":4},
+            {"k":"app","fn":8,"arg":3},
+            {"k":"forall","name":0,"bi":"default","ty":2,"body":9},
+            {"k":"forall","name":0,"bi":"default","ty":2,"body":10},
+            {"k":"forall","name":0,"bi":"default","ty":0,"body":11},
+            {"k":"forall","name":0,"bi":"default","ty":0,"body":12},
+            {"k":"const","name":3,"ls":[]},
+            {"k":"const","name":4,"ls":[]},
+            {"k":"const","name":5,"ls":[]},
+            {"k":"const","name":6,"ls":[]},
+            {"k":"app","fn":7,"arg":14},
+            {"k":"app","fn":18,"arg":15},
+            {"k":"const","name":2,"ls":[]},
+            {"k":"app","fn":20,"arg":14},
+            {"k":"app","fn":21,"arg":15},
+            {"k":"app","fn":22,"arg":16},
+            {"k":"app","fn":23,"arg":17},
+            {"k":"const","name":7,"ls":[]},
+            {"k":"proj","sname":1,"idx":0,"s":25}
+        ],
+        "decls":[
+            {"k":"induct","lparams":[],"num_params":2,"unsafe":false,"types":[{"name":1,"ty":6,"ctors":[{"name":2,"ty":13}]}]},
+            {"k":"axiom","name":3,"lparams":[],"ty":0,"unsafe":false},
+            {"k":"axiom","name":4,"lparams":[],"ty":0,"unsafe":false},
+            {"k":"axiom","name":5,"lparams":[],"ty":14,"unsafe":false},
+            {"k":"axiom","name":6,"lparams":[],"ty":15,"unsafe":false},
+            {"k":"def","name":7,"lparams":[],"ty":19,"val":24,"hints":"abbrev","hint_height":0,"safety":"safe"},
+            {"k":"thm","name":8,"lparams":[],"ty":14,"val":26}
+        ]
+    }"#;
+    let bin = json_bytes_to_lkir_bin(src.as_bytes()).unwrap();
+    let view = validate(&bin).unwrap();
+    let oc = Worker::new(1).check(&view, &Args::default());
+    assert!(oc.accepted, "CIQ fixture failed: {:?}", oc.error_kind);
+    let sha = digest(&bin);
+    let (cert, stats) = crate::cert::emit_cert_v2(&view, Some(&sha), false);
+    let (d, _s, _q, p, ciq) = verify_cert_v2_structure(&cert);
+    assert_eq!((d, ciq, p, stats.has_prim_expr), (7, 2, 0, false), "cert:\n{cert}");
+    assert!(cert.contains("D IN "), "expected D IN in:\n{cert}");
+    assert!(cert.contains("ST PJ "), "expected ST PJ in:\n{cert}");
+}
+
+fn synth_large_lkir(n_defs: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    use lamb_kernel_core::ir::{BinderInfo, BufWriter, DeclSafety, IrHeader, RedHints, IR_VERSION};
+    // Build a >600 KiB valid .lkir module with `n_defs` independent safe defs:
+    // def d_i : Prop -> Prop := fun x : Prop => x
+    // strings: "d000000" ..
+    let mut strings = Vec::new();
+    let mut names: Vec<(u32, u32, u32)> = vec![(0, 0, 0)]; // (tag, parent, off)
+    let mut lens: Vec<u32> = vec![0];
+    let mut sec_strs: Vec<Vec<u8>> = Vec::new();
+    for i in 0..n_defs {
+        let s = format!("def_{i:06}_pad_0123456789abcdef").into_bytes();
+        let off = strings.len() as u32;
+        strings.extend_from_slice(&s);
+        names.push((1, 0, off));
+        lens.push(s.len() as u32);
+        sec_strs.push(s);
+    }
+    let n_exprs = 4u32;
+    let h = IrHeader {
+        version: IR_VERSION,
+        flags: 0,
+        n_strings_bytes: strings.len() as u32,
+        n_names: names.len() as u32,
+        n_levels: 1,
+        n_level_lists: 0,
+        n_name_lists: 0,
+        n_exprs,
+        n_decls: n_defs as u32,
+        n_ind_types: 0,
+        n_ind_ctors: 0,
+        n_mut_defs: 0,
+    };
+    let mut out = vec![0u8; h.total_bytes().unwrap()];
+    let mut w = BufWriter::new(&mut out);
+    w.write_header(&h).unwrap();
+    w.write_bytes(&strings).unwrap();
+    for i in 0..names.len() {
+        if i == 0 {
+            w.write_name_anon().unwrap();
+        } else {
+            w.write_name_str(0, names[i].2, lens[i]).unwrap();
+        }
+    }
+    w.write_level_zero().unwrap();
+    w.write_expr_sort(0).unwrap(); // 0: Prop
+    w.write_expr_bvar(0).unwrap(); // 1: #0
+    w.write_expr_forall(BinderInfo::Default, 0, 0, 0).unwrap(); // 2: Prop -> Prop
+    w.write_expr_lam(BinderInfo::Default, 0, 0, 1).unwrap(); // 3: fun _ : Prop => #0
+    for i in 0..n_defs {
+        w.write_decl_def(
+            DeclSafety::Safe,
+            RedHints::Abbrev,
+            (i + 1) as u32,
+            0,
+            0,
+            2,
+            3,
+        )
+        .unwrap();
+    }
+    (out, sec_strs)
+}
+
+fn append_def_raw(base: &[u8], name: &[u8], bad_expr: Option<[u32; 6]>) -> Vec<u8> {
+    use lamb_kernel_core::ir::{HEADER_SIZE, IR_MAGIC};
+    let read_u32 = |off: usize| u32::from_le_bytes(base[off..off + 4].try_into().unwrap());
+    let n_str = read_u32(16);
+    let n_nm = read_u32(20);
+    let n_lv = read_u32(24);
+    let n_ll = read_u32(28);
+    let n_nl = read_u32(32);
+    let n_ex = read_u32(36);
+    let n_d = read_u32(40);
+    let n_it = read_u32(44);
+    let n_ic = read_u32(48);
+    let n_md = read_u32(52);
+    let mut off = HEADER_SIZE;
+    let mut take = |c: u32, st: usize| -> Vec<u8> {
+        let s = off;
+        off += (c as usize) * st;
+        base[s..off].to_vec()
+    };
+    let mut s_str = take(n_str, 1);
+    let mut s_nm = take(n_nm, 16);
+    let s_lv = take(n_lv, 12);
+    let s_ll = take(n_ll, 4);
+    let s_nl = take(n_nl, 4);
+    let mut s_ex = take(n_ex, 24);
+    let s_ic = take(n_ic, 8);
+    let s_it = take(n_it, 16);
+    let s_md = take(n_md, 32);
+    let mut s_d = take(n_d, 32);
+
+    let s_off = s_str.len() as u32;
+    s_str.extend_from_slice(name);
+    for v in [1u32, 0, s_off, name.len() as u32] {
+        s_nm.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut extra_ex = 0u32;
+    if let Some(ex) = bad_expr {
+        for v in ex {
+            s_ex.extend_from_slice(&v.to_le_bytes());
+        }
+        extra_ex = 1;
+    }
+    // def name : expr[2] := expr[3]
+    for v in [1u32, 0x100, n_nm, 0, 0, 2, 3, 0] {
+        s_d.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut out = Vec::with_capacity(base.len() + 128);
+    out.extend_from_slice(&IR_MAGIC);
+    for v in [
+        1u32,
+        0,
+        s_str.len() as u32,
+        n_nm + 1,
+        n_lv,
+        n_ll,
+        n_nl,
+        n_ex + extra_ex,
+        n_d + 1,
+        n_it,
+        n_ic,
+        n_md,
+        0,
+        0,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for s in [s_str, s_nm, s_lv, s_ll, s_nl, s_ex, s_ic, s_it, s_md, s_d] {
+        out.extend_from_slice(&s);
+    }
+    out
+}
+
+#[test]
+fn decl_cache_prefix_validated_pool_adversarial_tests() {
+    // 10,000 defs * ~70 B = ~700 KiB > PAR_HASH_THRESHOLD (512 KiB) -> exercises 8T HashPool!
+    let (base, _) = synth_large_lkir(10_000);
+    assert!(base.len() > 512 * 1024, "len={}", base.len());
+    let dir = format!(
+        "{}/lamb-dcache-pool-{}-{}",
+        std::env::temp_dir().display(),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    fs::create_dir_all(&dir).unwrap();
+    let f_base = format!("{dir}/base.lkir");
+    let f_leaf = format!("{dir}/leaf.lkir");
+    let f_flip = format!("{dir}/flip.lkir");
+    let f_bad_utf8 = format!("{dir}/bad_utf8.lkir");
+    let f_bad_edge = format!("{dir}/bad_edge.lkir");
+    let f_bad_tag = format!("{dir}/bad_tag.lkir");
+    let f_bad_pad = format!("{dir}/bad_pad.lkir");
+    let f_shadow_nat = format!("{dir}/shadow_nat.lkir");
+    let f_shadow_quot = format!("{dir}/shadow_quot.lkir");
+
+    let args = Args {
+        jobs: 8,
+        hash_mode: crate::args::HashMode::Tree,
+        ..Args::default()
+    };
+    let mut worker = Worker::new(8);
+    let mut store = crate::decl_cache::DeclCacheStore::open(&dir).unwrap();
+    store.enable_resident_delta();
+
+    // Seed cold
+    fs::write(&f_base, &base).unwrap();
+    let (oc0, ax0, _, _, st0) = store
+        .check_file(&f_base, Format::Bin, &args, &mut worker)
+        .unwrap();
+    assert!(oc0.accepted && oc0.decls_checked == 10_000);
+    let (exp_tree0, _) = crate::decl_cache::compute_tree_sha_bytes(&base, 1);
+    let exp_tree0_hex = String::from_utf8(lamb_kernel_core::ir::sha256_hex(&exp_tree0).to_vec()).unwrap();
+    assert_eq!(st0.tree_sha256.as_deref(), Some(exp_tree0_hex.as_str()));
+
+    // (d) & (e): Append-only 1-leaf hit matches non-pooled tree_sha256 and cold check identically!
+    let leaf = append_def_raw(&base, b"leaf_ok_01", None);
+    fs::write(&f_leaf, &leaf).unwrap();
+    let cold_view = validate(&leaf).unwrap();
+    let cold_oc = Worker::new(1).check(&cold_view, &args);
+    let (oc1, ax1, _, _, st1) = store
+        .check_file(&f_leaf, Format::Bin, &args, &mut worker)
+        .unwrap();
+    assert_eq!(oc1.accepted, cold_oc.accepted);
+    assert_eq!(oc1.decls_checked, 10_001);
+    assert_eq!(ax1, ax0);
+    assert_eq!((st1.rechecked_decls, st1.delta_reused_decls, st1.full_fallback), (1, 10_000, false));
+    let (exp_tree1, _) = crate::decl_cache::compute_tree_sha_bytes(&leaf, 1);
+    let exp_tree1_hex = String::from_utf8(lamb_kernel_core::ir::sha256_hex(&exp_tree1).to_vec()).unwrap();
+    assert_eq!(st1.tree_sha256.as_deref(), Some(exp_tree1_hex.as_str()));
+
+    // (a): 1-bit flip inside unchanged prefix (mutate decl[0]'s val from 3 -> 2) triggers full fallback & rejects!
+    let mut flip = leaf.clone();
+    let last_base_decl_val_off = flip.len() - 32 - 32 + 24; // decl[last-1] val word
+    flip[last_base_decl_val_off] ^= 0x01;
+    fs::write(&f_flip, &flip).unwrap();
+    let (oc_fl, _, _, _, st_fl) = store
+        .check_file(&f_flip, Format::Bin, &args, &mut worker)
+        .unwrap();
+    assert!(!oc_fl.accepted);
+    assert!(st_fl.full_fallback);
+
+    // (b): bad UTF-8, non-backward edge, invalid tag, non-zero padding in appended tail MUST be rejected!
+    fs::write(&f_bad_utf8, append_def_raw(&leaf, &[0xff, 0xfe], None)).unwrap();
+    assert!(store.check_file(&f_bad_utf8, Format::Bin, &args, &mut worker).is_err());
+
+    fs::write(&f_bad_edge, append_def_raw(&leaf, b"bad_edge", Some([3, 0, 99, 0, 0, 0]))).unwrap();
+    assert!(store.check_file(&f_bad_edge, Format::Bin, &args, &mut worker).is_err());
+
+    fs::write(&f_bad_tag, append_def_raw(&leaf, b"bad_tag", Some([99, 0, 0, 0, 0, 0]))).unwrap();
+    assert!(store.check_file(&f_bad_tag, Format::Bin, &args, &mut worker).is_err());
+
+    fs::write(&f_bad_pad, append_def_raw(&leaf, b"bad_pad", Some([1, 0, 0, 7, 0, 0]))).unwrap();
+    assert!(store.check_file(&f_bad_pad, Format::Bin, &args, &mut worker).is_err());
+
+    // (c): appended decl shadowing prelude name (`Nat` or `Quot.sound`) triggers full prelude check & is rejected!
+    fs::write(&f_shadow_nat, append_def_raw(&leaf, b"Nat", None)).unwrap();
+    let (oc_sn, _, _, _, st_sn) = store
+        .check_file(&f_shadow_nat, Format::Bin, &args, &mut worker)
+        .unwrap();
+    assert_eq!((oc_sn.accepted, oc_sn.error_kind, st_sn.full_fallback), (false, Some(lamb_kernel_core::ErrorKind::InvalidInduct), true));
+
+    // Append `axiom Quot.sound : Prop` (requires prior `DeclRef::Quot` + exact signature!).
+    let mut sq = {
+        use lamb_kernel_core::ir::{HEADER_SIZE, IR_MAGIC};
+        let r32 = |off: usize| u32::from_le_bytes(leaf[off..off + 4].try_into().unwrap());
+        let (n_str, n_nm, n_lv, n_ll, n_nl, n_ex, n_d, n_it, n_ic, n_md) =
+            (r32(16), r32(20), r32(24), r32(28), r32(32), r32(36), r32(40), r32(44), r32(48), r32(52));
+        let mut off = HEADER_SIZE;
+        let mut take = |c: u32, st: usize| -> Vec<u8> {
+            let s = off;
+            off += (c as usize) * st;
+            leaf[s..off].to_vec()
+        };
+        let mut s_str = take(n_str, 1);
+        let mut s_nm = take(n_nm, 16);
+        let s_lv = take(n_lv, 12);
+        let s_ll = take(n_ll, 4);
+        let s_nl = take(n_nl, 4);
+        let s_ex = take(n_ex, 24);
+        let s_ic = take(n_ic, 8);
+        let s_it = take(n_it, 16);
+        let s_md = take(n_md, 32);
+        let mut s_d = take(n_d, 32);
+        let q_off = s_str.len() as u32;
+        s_str.extend_from_slice(b"Quot");
+        let s_off = s_str.len() as u32;
+        s_str.extend_from_slice(b"sound");
+        for v in [1u32, 0, q_off, 4, 1, n_nm, s_off, 5] {
+            s_nm.extend_from_slice(&v.to_le_bytes());
+        }
+        // axiom Quot.sound : expr[0] (Prop)
+        for v in [0u32, 0, n_nm + 1, 0, 0, 0, 0, 0] {
+            s_d.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&IR_MAGIC);
+        for v in [1u32, 0, s_str.len() as u32, n_nm + 2, n_lv, n_ll, n_nl, n_ex, n_d + 1, n_it, n_ic, n_md, 0, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for s in [s_str, s_nm, s_lv, s_ll, s_nl, s_ex, s_ic, s_it, s_md, s_d] {
+            out.extend_from_slice(&s);
+        }
+        out
+    };
+    let _ = &mut sq;
+    fs::write(&f_shadow_quot, &sq).unwrap();
+    let (oc_sq, _, _, _, st_sq) = store
+        .check_file(&f_shadow_quot, Format::Bin, &args, &mut worker)
+        .unwrap();
+    assert_eq!((oc_sq.accepted, oc_sq.error_kind, st_sq.full_fallback), (false, Some(lamb_kernel_core::ErrorKind::InvalidInduct), true));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emit_cert_v3_header_and_backcompat() {
+    let src = r#"{
+        "schema":"lamb_lean_ir_v1",
+        "names":[
+            {"k":"anon"},
+            {"k":"str","p":0,"s":"Nat"},
+            {"k":"str","p":1,"s":"zero"},
+            {"k":"str","p":1,"s":"succ"},
+            {"k":"str","p":0,"s":"two"},
+            {"k":"str","p":0,"s":"t_eq"}
+        ],
+        "levels":[{"k":"zero"},{"k":"succ","a":0}],
+        "exprs":[
+            {"k":"sort","l":1},
+            {"k":"const","name":1,"ls":[]},
+            {"k":"forall","name":0,"bi":"default","ty":1,"body":1},
+            {"k":"lit_nat","v":"0"},
+            {"k":"lit_nat","v":"2"}
+        ],
+        "decls":[
+            {"k":"induct","lparams":[],"num_params":0,"unsafe":false,"types":[
+                {"name":1,"ty":0,"ctors":[
+                    {"name":2,"ty":1},
+                    {"name":3,"ty":2}
+                ]}
+            ]},
+            {"k":"def","name":4,"lparams":[],"ty":1,"val":4,"hints":"abbrev","hint_height":0,"safety":"safe"},
+            {"k":"def","name":5,"lparams":[],"ty":1,"val":3,"hints":"abbrev","hint_height":0,"safety":"safe"}
+        ]
+    }"#;
+    let bin = json_bytes_to_lkir_bin(src.as_bytes()).unwrap();
+    let view = validate(&bin).unwrap();
+    let oc = Worker::new(1).check(&view, &Args::default());
+    assert!(oc.accepted, "{:?}", oc.error_kind);
+    let sha = digest(&bin);
+
+    let (c1, _) = crate::cert::emit_cert(&view, Some(&sha), false);
+    assert!(c1.starts_with("LAMBCERT1 "));
+    let (c2, _) = crate::cert::emit_cert_v2(&view, Some(&sha), false);
+    assert!(c2.starts_with("LAMBCERT2 "));
+    let (c3, st3) = crate::cert::emit_cert_v3(&view, Some(&sha), false);
+    let lines: Vec<&str> = c3.lines().collect();
+    let hdr: Vec<&str> = lines[0].split_whitespace().collect();
+    assert_eq!(hdr.len(), 13, "hdr={}", lines[0]);
+    assert_eq!(hdr[0], "LAMBCERT3");
+    assert_eq!(hdr[1], sha);
+    assert_eq!(lines.last().copied(), Some(format!("END {}", lines.len()).as_str()));
+    assert_eq!(st3.prim, 0, "c3:\n{c3}");
+    assert!(st3.lit >= 2, "expected ST LN in:\n{c3}");
+    assert!(c3.contains("ST LN "), "expected ST LN in:\n{c3}");
 }

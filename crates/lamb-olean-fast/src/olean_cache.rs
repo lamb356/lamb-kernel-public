@@ -6,8 +6,8 @@
 //! fail-closed before reusing the cached `IrView` for checking.
 
 use crate::{
-    checked, display_name, ir, load_and_check_with_jobs, loader, primary_name, validated_export,
-    digest, Loaded, ModuleCheck,
+    checked, digest, display_name, ir, load_and_check_with_jobs, par_loader, primary_name,
+    validated_export_raw, Loaded, ModuleCheck,
 };
 use lamb_kernel_core::{CheckConfig, CheckOutcome};
 use lamb_olean_adapter::{ir_codec, ExportMode, OleanError};
@@ -133,15 +133,18 @@ impl OleanCache {
         self.misses += 1;
         let export_start = Instant::now();
         let Loaded {
-            doc,
+            raw_pool,
+            levels,
+            exprs,
+            decls,
             modules_loaded,
             lean_version,
             official_435: _,
             loaded_files,
-        } = loader::export_module_impl(module, paths, mode)?;
+        } = par_loader::export_module_parallel(module, paths, mode, jobs)?;
         let stamps: Vec<FileStamp> = loaded_files.iter().map(|p| FileStamp::capture(p)).collect();
-        let view = validated_export(&doc)?;
-        drop(doc);
+        let view = validated_export_raw(&raw_pool, &levels, &exprs, &decls)?;
+        drop((raw_pool, levels, exprs, decls));
         let (ir_sha256, lkir_bytes) = digest::canonical(&view).map_err(|e| {
             ir_codec::pack_to_bin(&view.doc)
                 .err()
@@ -222,6 +225,6 @@ impl OleanCache {
 }
 
 #[allow(dead_code)]
-fn _keep_import(_: fn(&str, &[&Path], ExportMode, u32, CheckConfig, Option<&str>, Option<usize>) -> Result<(ModuleCheck, ir::IrView<'static>, bool), OleanError>) {
+fn _keep_import(_: fn(&str, &[&Path], ExportMode, u32, CheckConfig, Option<&str>, Option<usize>, bool) -> Result<(ModuleCheck, ir::IrView<'static>, bool), OleanError>) {
     let _ = load_and_check_with_jobs;
 }

@@ -22,7 +22,12 @@
 //!   checked via `lamb-kernel-fast` (with scalar fallback). Any slice failure
 //!   fails closed to a full module check.
 
-use crate::{args::Args, args::Format, jobs, prelude::valid_prelude, report::format_ir_name};
+use crate::{
+    args::{Args, Format, HashMode},
+    jobs,
+    prelude::valid_prelude,
+    report::format_ir_name,
+};
 use lamb_kernel_core::{
     ir::{
         sha256_hex, BufWriter, DeclRef, DeclSafety, ExprRef, IrHeader, IrView, LevelRef, NameRef,
@@ -39,8 +44,16 @@ use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
+
+#[path = "decl_cache_delta.rs"]
+mod delta;
+use delta::{
+    extract_expr_lbr, section_counts, section_ranges, split_sections, tail_might_touch_prelude,
+    view_has_prelude_root, HashPool, IrSrc, SectionOverlay, ShardStamp, NUM_SECTIONS,
+};
 
 const RECORD_MAGIC: &[u8; 4] = b"LDCR";
 const MANIFEST_MAGIC: &[u8; 4] = b"LMNM";
@@ -79,6 +92,7 @@ pub struct DeclCachePhases {
     pub exe_sha_ns: u64,
     pub file_read_ns: u64,
     pub file_sha_ns: u64,
+    pub prefix_cmp_ns: u64,
     pub manifest_ns: u64,
     pub validate_ns: u64,
     pub prelude_ns: u64,
@@ -86,6 +100,7 @@ pub struct DeclCachePhases {
     pub level_hash_ns: u64,
     pub decl_hash_ns: u64,
     pub bucket_read_ns: u64,
+    pub axioms_ns: u64,
     pub slice_build_ns: u64,
     pub slice_validate_ns: u64,
     pub slice_check_ns: u64,
@@ -98,6 +113,7 @@ impl DeclCachePhases {
             "exe_sha_ns": self.exe_sha_ns,
             "file_read_ns": self.file_read_ns,
             "file_sha_ns": self.file_sha_ns,
+            "prefix_cmp_ns": self.prefix_cmp_ns,
             "manifest_ns": self.manifest_ns,
             "validate_ns": self.validate_ns,
             "prelude_ns": self.prelude_ns,
@@ -105,6 +121,7 @@ impl DeclCachePhases {
             "level_hash_ns": self.level_hash_ns,
             "decl_hash_ns": self.decl_hash_ns,
             "bucket_read_ns": self.bucket_read_ns,
+            "axioms_ns": self.axioms_ns,
             "slice_build_ns": self.slice_build_ns,
             "slice_validate_ns": self.slice_validate_ns,
             "slice_check_ns": self.slice_check_ns,
@@ -124,7 +141,17 @@ pub struct DeclCacheStats {
     pub manifest_hit: bool,
     pub delta_reused_decls: usize,
     pub full_fallback: bool,
+    pub tree_sha256: Option<String>,
+    pub hash_mode: Option<&'static str>,
     pub phases: DeclCachePhases,
+}
+
+pub struct PrehashData {
+    pub tree_sha: [u8; 32],
+    pub lin_sha: Option<[u8; 32]>,
+    pub bin: Vec<u8>,
+    pub read_ns: u64,
+    pub hash_ns: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -410,7 +437,7 @@ pub fn compute_tree_sha_bytes(data: &[u8], jobs: usize) -> ([u8; 32], Option<[u8
         return (root, Some(lin));
     }
     let num_chunks = (data.len() + TREE_CHUNK_BYTES - 1) / TREE_CHUNK_BYTES;
-    let threads = jobs.clamp(1, 4).min(num_chunks);
+    let threads = jobs.clamp(1, 8).min(num_chunks);
     let mut leaves = vec![[0u8; 32]; num_chunks];
     if threads == 1 {
         for (k, chunk) in data.chunks(TREE_CHUNK_BYTES).enumerate() {
@@ -462,14 +489,15 @@ fn combine_tree_root(file_len: u64, leaves: &[[u8; 32]]) -> [u8; 32] {
     ctx.finish().as_ref().try_into().unwrap()
 }
 
-/// Read every byte of regular non-symlink `.lkir` file `path` and compute its
-/// deterministic `tree_sha256` in parallel (up to `threads <= 4`) using fixed
-/// 256 KiB per-thread buffers so a manifest hit never allocates a multi-MB `Vec`.
+/// Single-pass read + deterministic `tree_sha256` (up to `threads <= 8`)
+/// straight into `reuse_buf` (or a new `Vec<u8>`) so manifest misses NEVER read
+/// the file twice and resident `serve` avoids page faults across edits.
 #[cfg(unix)]
-fn read_and_tree_hash_file(
+fn read_and_tree_hash_into(
     path: &str,
     jobs: usize,
-) -> Result<Option<([u8; 32], Option<[u8; 32]>, usize, u64, u64)>, String> {
+    reuse_buf: Option<Vec<u8>>,
+) -> Result<Option<PrehashData>, String> {
     let t_open = Instant::now();
     let meta = fs::symlink_metadata(path).map_err(|e| format!("failed to stat '{path}': {e}"))?;
     if !meta.is_file() {
@@ -491,7 +519,8 @@ fn read_and_tree_hash_file(
         return Ok(None);
     }
     if file_len <= PAR_HASH_THRESHOLD {
-        let mut raw = Vec::new();
+        let mut raw = reuse_buf.unwrap_or_default();
+        raw.clear();
         raw.try_reserve_exact(file_len)
             .map_err(|e| format!("failed to allocate buffer for '{path}': {e}"))?;
         let mut f2 = file;
@@ -499,55 +528,83 @@ fn read_and_tree_hash_file(
             .map_err(|e| format!("failed to read '{path}': {e}"))?;
         let read_ns = t_open.elapsed().as_nanos() as u64;
         let t_h = Instant::now();
-        let (tree, lin) = compute_tree_sha_bytes(&raw, 1);
+        let (tree_sha, lin_sha) = compute_tree_sha_bytes(&raw, 1);
         let hash_ns = t_h.elapsed().as_nanos() as u64;
-        return Ok(Some((tree, lin, raw.len(), read_ns, hash_ns)));
+        return Ok(Some(PrehashData {
+            tree_sha,
+            lin_sha,
+            bin: raw,
+            read_ns,
+            hash_ns,
+        }));
     }
     let t_all = Instant::now();
+    let mut raw = reuse_buf.unwrap_or_default();
+    if raw.len() < file_len {
+        raw.try_reserve_exact(file_len - raw.len())
+            .map_err(|e| format!("failed to allocate buffer for '{path}': {e}"))?;
+        raw.resize(file_len, 0);
+    } else if raw.len() > file_len {
+        // Avoid zero-filling already-faulted pages that `read_exact_at` immediately overwrites.
+        raw.truncate(file_len);
+    }
     let num_chunks = (file_len + TREE_CHUNK_BYTES - 1) / TREE_CHUNK_BYTES;
-    let threads = jobs.clamp(1, 4).min(num_chunks);
+    let threads = jobs.clamp(1, 8).min(num_chunks);
     let mut leaves = vec![[0u8; 32]; num_chunks];
     let chunk_per_thread = (num_chunks + threads - 1) / threads;
+    let bytes_per_thread = chunk_per_thread * TREE_CHUNK_BYTES;
     let mut read_ns_sum = 0u64;
     let mut hash_ns_sum = 0u64;
     if threads == 1 {
-        let mut buf = vec![0u8; TREE_CHUNK_BYTES];
-        for (k, slot) in leaves.iter_mut().enumerate() {
-            let off = k * TREE_CHUNK_BYTES;
-            let len = TREE_CHUNK_BYTES.min(file_len - off);
+        for (k, (slot, sub)) in leaves
+            .iter_mut()
+            .zip(raw.chunks_mut(TREE_CHUNK_BYTES))
+            .enumerate()
+        {
+            let off = (k * TREE_CHUNK_BYTES) as u64;
             let tr = Instant::now();
-            file.read_exact_at(&mut buf[..len], off as u64)
+            file.read_exact_at(sub, off)
                 .map_err(|e| format!("failed to read '{path}': {e}"))?;
             read_ns_sum += tr.elapsed().as_nanos() as u64;
             let th = Instant::now();
-            *slot = hash_tree_leaf(k as u64, &buf[..len]);
+            *slot = hash_tree_leaf(k as u64, sub);
             hash_ns_sum += th.elapsed().as_nanos() as u64;
         }
-        let root = combine_tree_root(file_len as u64, &leaves);
-        return Ok(Some((root, None, file_len, read_ns_sum, hash_ns_sum)));
+        let tree_sha = combine_tree_root(file_len as u64, &leaves);
+        return Ok(Some(PrehashData {
+            tree_sha,
+            lin_sha: None,
+            bin: raw,
+            read_ns: read_ns_sum,
+            hash_ns: hash_ns_sum,
+        }));
     }
     let leaf_chunks: Vec<&mut [[u8; 32]]> = leaves.chunks_mut(chunk_per_thread).collect();
+    let byte_chunks: Vec<&mut [u8]> = raw.chunks_mut(bytes_per_thread).collect();
     let fref = &file;
     let errs: Vec<Result<(u64, u64), String>> = thread::scope(|s| {
         let handles: Vec<_> = leaf_chunks
             .into_iter()
+            .zip(byte_chunks)
             .enumerate()
-            .map(|(t, out_slice)| {
+            .map(|(t, (out_slice, dst_slice))| {
                 let base_k = t * chunk_per_thread;
                 s.spawn(move || -> Result<(u64, u64), String> {
-                    let mut buf = vec![0u8; TREE_CHUNK_BYTES];
                     let mut r_ns = 0u64;
                     let mut h_ns = 0u64;
-                    for (local_i, slot) in out_slice.iter_mut().enumerate() {
+                    for (local_i, (slot, sub)) in out_slice
+                        .iter_mut()
+                        .zip(dst_slice.chunks_mut(TREE_CHUNK_BYTES))
+                        .enumerate()
+                    {
                         let k = base_k + local_i;
-                        let off = k * TREE_CHUNK_BYTES;
-                        let len = TREE_CHUNK_BYTES.min(file_len - off);
+                        let off = (k * TREE_CHUNK_BYTES) as u64;
                         let tr = Instant::now();
-                        fref.read_exact_at(&mut buf[..len], off as u64)
+                        fref.read_exact_at(sub, off)
                             .map_err(|e| format!("failed to read '{path}': {e}"))?;
                         r_ns += tr.elapsed().as_nanos() as u64;
                         let th = Instant::now();
-                        *slot = hash_tree_leaf(k as u64, &buf[..len]);
+                        *slot = hash_tree_leaf(k as u64, sub);
                         h_ns += th.elapsed().as_nanos() as u64;
                     }
                     Ok((r_ns, h_ns))
@@ -562,57 +619,17 @@ fn read_and_tree_hash_file(
         hash_ns_sum = hash_ns_sum.max(h);
     }
     let wall_ns = t_all.elapsed().as_nanos() as u64;
-    let root = combine_tree_root(file_len as u64, &leaves);
-    // Keep reported read_ns + hash_ns summing close to measured wall_ns.
+    let tree_sha = combine_tree_root(file_len as u64, &leaves);
     let denom = read_ns_sum.saturating_add(hash_ns_sum).max(1);
     let r_scaled = (wall_ns as u128 * read_ns_sum as u128 / denom as u128) as u64;
     let h_scaled = wall_ns.saturating_sub(r_scaled);
-    Ok(Some((root, None, file_len, r_scaled, h_scaled)))
-}
-
-#[cfg(unix)]
-fn read_file_parallel(path: &str, jobs: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("failed to stat '{path}': {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("file is symlink or not regular: '{path}'"));
-    }
-    let file = fs::File::open(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-    let fmeta = file.metadata().map_err(|e| format!("failed to stat '{path}': {e}"))?;
-    if !fmeta.is_file() {
-        return Err(format!("file is symlink or not regular: '{path}'"));
-    }
-    let file_len = usize::try_from(fmeta.len()).unwrap_or(0);
-    if file_len <= PAR_HASH_THRESHOLD || jobs <= 1 {
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(file_len)
-            .map_err(|e| format!("failed to allocate buffer for '{path}': {e}"))?;
-        let mut f2 = file;
-        f2.read_to_end(&mut raw)
-            .map_err(|e| format!("failed to read '{path}': {e}"))?;
-        return Ok(raw);
-    }
-    let mut raw = vec![0u8; file_len];
-    let threads = jobs.clamp(1, 4);
-    let chunk_size = (file_len + threads - 1) / threads;
-    let fref = &file;
-    let results: Vec<Result<(), String>> = thread::scope(|s| {
-        let handles: Vec<_> = raw
-            .chunks_mut(chunk_size)
-            .enumerate()
-            .map(|(t, dst)| {
-                let off = (t * chunk_size) as u64;
-                s.spawn(move || {
-                    fref.read_exact_at(dst, off)
-                        .map_err(|e| format!("failed to read '{path}': {e}"))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    for r in results {
-        r?;
-    }
-    Ok(raw)
+    Ok(Some(PrehashData {
+        tree_sha,
+        lin_sha: None,
+        bin: raw,
+        read_ns: r_scaled,
+        hash_ns: h_scaled,
+    }))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -768,7 +785,98 @@ struct CommonPrefixes {
     decls: u32,
 }
 
+fn section_offsets_from_header(h: &IrHeader) -> SectionOffsets {
+    let mut off = HEADER_SIZE;
+    let mut take = |count: u32, stride: usize| -> (usize, usize) {
+        let start = off;
+        let len = (count as usize) * stride;
+        off += len;
+        (start, off)
+    };
+    let strings = take(h.n_strings_bytes, 1);
+    let names = take(h.n_names, 16);
+    let levels = take(h.n_levels, 12);
+    let level_lists = take(h.n_level_lists, 4);
+    let name_lists = take(h.n_name_lists, 4);
+    let exprs = take(h.n_exprs, 24);
+    let ind_ctors = take(h.n_ind_ctors, 8);
+    let ind_types = take(h.n_ind_types, 16);
+    let mut_defs = take(h.n_mut_defs, 32);
+    let decls = take(h.n_decls, 32);
+    SectionOffsets {
+        strings,
+        names,
+        levels,
+        level_lists,
+        name_lists,
+        exprs,
+        ind_ctors,
+        ind_types,
+        mut_defs,
+        decls,
+    }
+}
+
 impl CommonPrefixes {
+    fn compute_sections(
+        prev_sections: &[Arc<Vec<u8>>; NUM_SECTIONS],
+        cur_bin: &[u8],
+        cur_off: &SectionOffsets,
+    ) -> Self {
+        let cr = section_ranges(cur_off);
+        let strings = common_prefix_len(&prev_sections[0], &cur_bin[cr[0].0..cr[0].1]) as u32;
+        let names_raw = (common_prefix_len(&prev_sections[1], &cur_bin[cr[1].0..cr[1].1]) / 16) as u32;
+        let levels_raw = (common_prefix_len(&prev_sections[2], &cur_bin[cr[2].0..cr[2].1]) / 12) as u32;
+        let level_lists = (common_prefix_len(&prev_sections[3], &cur_bin[cr[3].0..cr[3].1]) / 4) as u32;
+        let name_lists = (common_prefix_len(&prev_sections[4], &cur_bin[cr[4].0..cr[4].1]) / 4) as u32;
+        let exprs = (common_prefix_len(&prev_sections[5], &cur_bin[cr[5].0..cr[5].1]) / 24) as u32;
+        let ind_ctors = (common_prefix_len(&prev_sections[6], &cur_bin[cr[6].0..cr[6].1]) / 8) as u32;
+        let ind_types = (common_prefix_len(&prev_sections[7], &cur_bin[cr[7].0..cr[7].1]) / 16) as u32;
+        let mut_defs = (common_prefix_len(&prev_sections[8], &cur_bin[cr[8].0..cr[8].1]) / 32) as u32;
+        let decls = (common_prefix_len(&prev_sections[9], &cur_bin[cr[9].0..cr[9].1]) / 32) as u32;
+
+        let mut safe_names = 0u32;
+        let nb = &cur_bin[cr[1].0..cr[1].1];
+        while safe_names < names_raw {
+            let base = (safe_names as usize) * 16;
+            let tag = u32::from_le_bytes(nb[base..base + 4].try_into().unwrap());
+            if tag == 1 {
+                let soff = u32::from_le_bytes(nb[base + 8..base + 12].try_into().unwrap());
+                let slen = u32::from_le_bytes(nb[base + 12..base + 16].try_into().unwrap());
+                if soff.checked_add(slen).is_none_or(|end| end > strings) {
+                    break;
+                }
+            }
+            safe_names += 1;
+        }
+        let mut safe_levels = 0u32;
+        let lb = &cur_bin[cr[2].0..cr[2].1];
+        while safe_levels < levels_raw {
+            let base = (safe_levels as usize) * 12;
+            let tag = u32::from_le_bytes(lb[base..base + 4].try_into().unwrap());
+            if tag == 4 {
+                let nm = u32::from_le_bytes(lb[base + 4..base + 8].try_into().unwrap());
+                if nm >= safe_names {
+                    break;
+                }
+            }
+            safe_levels += 1;
+        }
+        Self {
+            strings,
+            safe_names,
+            safe_levels,
+            level_lists,
+            name_lists,
+            exprs,
+            ind_ctors,
+            ind_types,
+            mut_defs,
+            decls,
+        }
+    }
+
+    #[allow(dead_code)]
     fn compute(prev_bin: &[u8], prev_off: &SectionOffsets, cur_bin: &[u8], cur_off: &SectionOffsets) -> Self {
         fn sl(b: &[u8], r: (usize, usize)) -> &[u8] {
             &b[r.0..r.1]
@@ -833,7 +941,10 @@ struct PrevModuleState {
     compat_lean4: bool,
     budget: u32,
     memo_pow2: u32,
-    bin: Vec<u8>,
+    header: IrHeader,
+    sections: [Arc<Vec<u8>>; NUM_SECTIONS],
+    expr_lbr: Vec<u32>,
+    has_prelude_root: bool,
     off: SectionOffsets,
     name_hashes: Vec<[u8; 32]>,
     level_hashes: Vec<[u8; 32]>,
@@ -843,6 +954,22 @@ struct PrevModuleState {
     raw_deps: Vec<Vec<u32>>,
     lit_flags: Vec<u8>,
     bounds: Vec<DeclRefBounds>,
+    owner_by_hash: HashMap<[u8; 32], usize>,
+    nat_owner: Option<usize>,
+    str_owners: Vec<usize>,
+    eq_owner: Option<usize>,
+    quot_owner: Option<usize>,
+    bool_owner: Option<usize>,
+    axioms: BTreeSet<String>,
+    axioms_vec: Vec<String>,
+    axiom_count: u32,
+    any_sorry: bool,
+}
+
+impl PrevModuleState {
+    fn section_lens(&self) -> [usize; NUM_SECTIONS] {
+        std::array::from_fn(|i| self.sections[i].len())
+    }
 }
 
 enum SeenTable {
@@ -985,6 +1112,9 @@ pub struct DeclCacheStore {
     seq: AtomicU64,
     keep_prev: bool,
     prev: Option<PrevModuleState>,
+    scratch_bin: Vec<u8>,
+    hash_pool: HashPool,
+    shard_cache: [Option<(Option<ShardStamp>, HashMap<[u8; 32], DeclRecord>)>; NUM_SHARDS],
 }
 
 impl DeclCacheStore {
@@ -1008,6 +1138,9 @@ impl DeclCacheStore {
             seq: AtomicU64::new(0),
             keep_prev: false,
             prev: None,
+            scratch_bin: Vec::new(),
+            hash_pool: HashPool::default(),
+            shard_cache: std::array::from_fn(|_| None),
         })
     }
 
@@ -1029,6 +1162,9 @@ impl DeclCacheStore {
             seq: AtomicU64::new(0),
             keep_prev: false,
             prev: None,
+            scratch_bin: Vec::new(),
+            hash_pool: HashPool::default(),
+            shard_cache: std::array::from_fn(|_| None),
         })
     }
 
@@ -1036,19 +1172,19 @@ impl DeclCacheStore {
         self.open_exe_sha_ns
     }
 
-    /// Public helper allowing CLI to overlap `exe_sha` with parallel file read + tree_sha256.
+    /// Public helper allowing CLI to overlap `exe_sha` with single-pass parallel
+    /// file read + deterministic `tree_sha256` (zero double-read on miss).
     pub fn prehash_file(
         path: &str,
         format: Format,
         jobs: usize,
-    ) -> Result<Option<([u8; 32], Option<[u8; 32]>, u64, u64)>, String> {
+    ) -> Result<Option<PrehashData>, String> {
         #[cfg(unix)]
         {
             if matches!(format, Format::Json) {
                 return Ok(None);
             }
-            return Ok(read_and_tree_hash_file(path, jobs)?
-                .map(|(tree, lin, _len, r_ns, h_ns)| (tree, lin, r_ns, h_ns)));
+            return read_and_tree_hash_into(path, jobs, None);
         }
         #[cfg(not(unix))]
         {
@@ -1082,13 +1218,14 @@ impl DeclCacheStore {
         );
         let raw = fs::read(self.manifest_path(&key)).ok()?;
         let rec = ManifestRecord::decode(&raw)?;
+        let need_ir_sha = !args.no_hash && args.hash_mode == HashMode::Linear;
         rec.matches(
             tree_sha,
             &self.exe_sha,
             args.compat.is_lean4(),
             args.budget,
             args.config.memo_pow2,
-            !args.no_hash,
+            need_ir_sha,
         )
         .then_some(rec)
     }
@@ -1148,7 +1285,24 @@ impl DeclCacheStore {
         map
     }
 
-    fn store_records(&self, updates: Vec<DeclRecord>) -> Result<(), String> {
+    fn load_shard_cached(&mut self, shard: usize) -> &HashMap<[u8; 32], DeclRecord> {
+        let path = self.shard_path(shard);
+        let stamp = ShardStamp::capture(&path);
+        let hit = self.shard_cache[shard]
+            .as_ref()
+            .is_some_and(|(s, _)| *s == stamp);
+        if !hit {
+            let map = if stamp.is_some() {
+                self.load_shard(shard)
+            } else {
+                HashMap::new()
+            };
+            self.shard_cache[shard] = Some((stamp, map));
+        }
+        &self.shard_cache[shard].as_ref().unwrap().1
+    }
+
+    fn store_records(&mut self, updates: Vec<DeclRecord>) -> Result<(), String> {
         if updates.is_empty() {
             return Ok(());
         }
@@ -1160,7 +1314,7 @@ impl DeclCacheStore {
             if new_recs.is_empty() {
                 continue;
             }
-            let mut map = self.load_shard(shard);
+            let mut map = self.load_shard_cached(shard).clone();
             for r in new_recs {
                 map.insert(r.merkle, r);
             }
@@ -1182,6 +1336,8 @@ impl DeclCacheStore {
                 let _ = fs::remove_file(&tmp);
                 format!("failed to commit decl cache shard '{}': {e}", dst.display())
             })?;
+            let stamp = ShardStamp::capture(&dst);
+            self.shard_cache[shard] = Some((stamp, map));
         }
         Ok(())
     }
@@ -1232,7 +1388,7 @@ impl DeclCacheStore {
         format: Format,
         args: &Args<'_>,
         worker: &mut jobs::Worker,
-        prehashed: Option<([u8; 32], Option<[u8; 32]>, u64, u64)>,
+        prehashed: Option<PrehashData>,
     ) -> Result<(CheckOutcome, Vec<String>, Option<String>, Option<String>, DeclCacheStats), String>
     {
         let mut phases = DeclCachePhases::default();
@@ -1257,13 +1413,27 @@ impl DeclCacheStore {
             ));
         }
 
-        if let Some((tree_sha, lin_sha, r_ns, h_ns)) = prehashed {
-            phases.file_read_ns = r_ns;
-            phases.file_sha_ns = h_ns;
+        let want_lin = !args.no_hash && args.hash_mode == HashMode::Linear;
+        let report_mode = if want_lin { "linear" } else { "tree" };
+
+        if let Some(pd) = prehashed {
+            phases.file_read_ns = pd.read_ns;
+            phases.file_sha_ns = pd.hash_ns;
             let tm = Instant::now();
-            if let Some(mrec) = self.load_manifest(&tree_sha, args) {
+            if let Some(mrec) = self.load_manifest(&pd.tree_sha, args) {
                 phases.manifest_ns = tm.elapsed().as_nanos() as u64;
-                let sha_out = (!args.no_hash).then(|| hex32(&lin_sha.unwrap_or(mrec.ir_sha)));
+                let sha_out = if args.no_hash || args.hash_mode == HashMode::Tree {
+                    None
+                } else if want_lin {
+                    Some(hex32(&pd.lin_sha.unwrap_or(mrec.ir_sha)))
+                } else {
+                    pd.lin_sha
+                        .or_else(|| mrec.has_ir_sha.then_some(mrec.ir_sha))
+                        .map(|s| hex32(&s))
+                };
+                if self.keep_prev {
+                    self.scratch_bin = pd.bin;
+                }
                 let oc = Self::manifest_outcome(&mrec, args);
                 let total = mrec.total_decls as usize;
                 return Ok((
@@ -1281,62 +1451,167 @@ impl DeclCacheStore {
                         manifest_hit: true,
                         delta_reused_decls: 0,
                         full_fallback: false,
+                        tree_sha256: Some(hex32(&pd.tree_sha)),
+                        hash_mode: Some(report_mode),
                         phases,
                     },
                 ));
             }
             phases.manifest_ns = tm.elapsed().as_nanos() as u64;
-            #[cfg(unix)]
-            let bin = {
-                let tr2 = Instant::now();
-                let b = read_file_parallel(path, args.jobs)?;
-                phases.file_read_ns += tr2.elapsed().as_nanos() as u64;
-                b
-            };
-            #[cfg(not(unix))]
-            let bin = jobs::read(path, format)?;
-            return self.check_bin_with_tree(bin, tree_sha, lin_sha, args, worker, phases);
+            return self.check_bin_with_tree(pd.bin, pd.tree_sha, pd.lin_sha, args, worker, phases);
         }
 
-        // Fast-path: parallel chunked read + tree_sha256 without allocating a 10+ MB `bin`
-        // (avoids 2,675 page faults on manifest HIT in both CLI and resident `serve`).
+        // Single-pass persistent-pool parallel read (up to 8T) + deterministic `tree_sha256`
+        // + fused section-wise `memcmp` against immutable `prev` sections (zero OS thread spawns,
+        // zero second 10.96 MB scan, zero `bin` memcpy on append-only delta hit!).
         #[cfg(unix)]
-        if !matches!(format, Format::Json) && args.emit_cert.is_none() {
-            if let Some((tree_sha, lin_sha, _len, r_ns, h_ns)) = read_and_tree_hash_file(path, args.jobs)? {
-                phases.file_read_ns = r_ns;
-                phases.file_sha_ns = h_ns;
-                let tm = Instant::now();
-                if let Some(mrec) = self.load_manifest(&tree_sha, args) {
+        if !matches!(format, Format::Json)
+            && args.emit_cert.is_none()
+            && args.emit_cert_v2.is_none()
+            && args.emit_cert_v3.is_none()
+        {
+            let prev_cmp = if self.keep_prev {
+                self.prev.as_ref().and_then(|p| {
+                    (p.exe_sha == self.exe_sha
+                        && p.compat_lean4 == args.compat.is_lean4()
+                        && p.budget == args.budget
+                        && p.memo_pow2 == args.config.memo_pow2)
+                        .then(|| {
+                            let arcs = std::array::from_fn(|i| Arc::clone(&p.sections[i]));
+                            let lens = p.section_lens();
+                            (arcs, lens)
+                        })
+                })
+            } else {
+                None
+            };
+            let fmeta_len = fs::symlink_metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| usize::try_from(m.len()).unwrap_or(0));
+            if fmeta_len.is_some_and(|l| l > PAR_HASH_THRESHOLD) {
+                if let Some(fr) = self.hash_pool.read_hash_and_cmp(path, args.jobs, prev_cmp)? {
+                    phases.file_read_ns = fr.read_ns;
+                    phases.file_sha_ns = fr.hash_ns;
+                    phases.prefix_cmp_ns = fr.cmp_ns;
+                    let tm = Instant::now();
+                    if let Some(mrec) = self.load_manifest(&fr.tree_sha, args) {
+                        phases.manifest_ns = tm.elapsed().as_nanos() as u64;
+                        self.hash_pool.recycle(fr.slabs.into_slabs());
+                        let sha_out = if args.no_hash || args.hash_mode == HashMode::Tree {
+                            None
+                        } else if want_lin {
+                            Some(hex32(&mrec.ir_sha))
+                        } else {
+                            mrec.has_ir_sha.then_some(mrec.ir_sha).map(|s| hex32(&s))
+                        };
+                        let oc = Self::manifest_outcome(&mrec, args);
+                        let total = mrec.total_decls as usize;
+                        return Ok((
+                            oc,
+                            mrec.axioms,
+                            sha_out,
+                            None,
+                            DeclCacheStats {
+                                total_decls: total,
+                                hits: total,
+                                misses: 0,
+                                rechecked_decls: 0,
+                                cone_decls: 0,
+                                slice_decls_checked: 0,
+                                manifest_hit: true,
+                                delta_reused_decls: 0,
+                                full_fallback: false,
+                                tree_sha256: Some(hex32(&fr.tree_sha)),
+                                hash_mode: Some(report_mode),
+                                phases,
+                            },
+                        ));
+                    }
                     phases.manifest_ns = tm.elapsed().as_nanos() as u64;
-                    let sha_out = (!args.no_hash).then(|| hex32(&lin_sha.unwrap_or(mrec.ir_sha)));
-                    let oc = Self::manifest_outcome(&mrec, args);
-                    let total = mrec.total_decls as usize;
-                    return Ok((
-                        oc,
-                        mrec.axioms,
-                        sha_out,
-                        None,
-                        DeclCacheStats {
-                            total_decls: total,
-                            hits: total,
-                            misses: 0,
-                            rechecked_decls: 0,
-                            cone_decls: 0,
-                            slice_decls_checked: 0,
-                            manifest_hit: true,
-                            delta_reused_decls: 0,
-                            full_fallback: false,
-                            phases,
-                        },
-                    ));
+
+                    // Fast path: if fused 8T memcmp proved EVERY byte of EVERY section in `prev`
+                    // matches verbatim and all sections only grew (append-only), validate ONLY
+                    // the appended tail without assembling `bin` or scanning 432K exprs!
+                    if !want_lin {
+                        if let (Some(ref cb), Some((cur_hdr, cur_off))) =
+                            (&fr.common_bytes, &fr.header)
+                        {
+                            let append_only = self.prev.as_ref().is_some_and(|p| {
+                                let pl = p.section_lens();
+                                let cr = section_ranges(cur_off);
+                                (0..NUM_SECTIONS).all(|s| cb[s] == pl[s] && cr[s].1 - cr[s].0 >= pl[s])
+                            });
+                            if append_only {
+                                if let Some(res) = self.try_append_only_check(
+                                    &fr.slabs,
+                                    fr.tree_sha,
+                                    *cur_hdr,
+                                    cur_off,
+                                    args,
+                                    worker,
+                                    &mut phases,
+                                )? {
+                                    self.hash_pool.recycle(fr.slabs.into_slabs());
+                                    return Ok(res);
+                                }
+                            }
+                        }
+                    }
+
+                    let bin = fr.slabs.to_contiguous();
+                    self.hash_pool.recycle(fr.slabs.into_slabs());
+                    return self.check_bin_with_tree(bin, fr.tree_sha, None, args, worker, phases);
                 }
-                phases.manifest_ns = tm.elapsed().as_nanos() as u64;
-                // Manifest miss: read into `bin` (reusing previous buffer if present? no, fresh)
-                // and overlap linear `ir_sha256` with checking when needed.
-                let tr2 = Instant::now();
-                let bin = read_file_parallel(path, args.jobs)?;
-                phases.file_read_ns += tr2.elapsed().as_nanos() as u64;
-                return self.check_bin_with_tree(bin, tree_sha, lin_sha, args, worker, phases);
+            } else {
+                let reuse = self
+                    .keep_prev
+                    .then(|| std::mem::take(&mut self.scratch_bin))
+                    .filter(|b| !b.is_empty());
+                if let Some(pd) = read_and_tree_hash_into(path, args.jobs, reuse)? {
+                    phases.file_read_ns = pd.read_ns;
+                    phases.file_sha_ns = pd.hash_ns;
+                    let tm = Instant::now();
+                    if let Some(mrec) = self.load_manifest(&pd.tree_sha, args) {
+                        phases.manifest_ns = tm.elapsed().as_nanos() as u64;
+                        let sha_out = if args.no_hash || args.hash_mode == HashMode::Tree {
+                            None
+                        } else if want_lin {
+                            Some(hex32(&pd.lin_sha.unwrap_or(mrec.ir_sha)))
+                        } else {
+                            pd.lin_sha
+                                .or_else(|| mrec.has_ir_sha.then_some(mrec.ir_sha))
+                                .map(|s| hex32(&s))
+                        };
+                        if self.keep_prev {
+                            self.scratch_bin = pd.bin;
+                        }
+                        let oc = Self::manifest_outcome(&mrec, args);
+                        let total = mrec.total_decls as usize;
+                        return Ok((
+                            oc,
+                            mrec.axioms,
+                            sha_out,
+                            None,
+                            DeclCacheStats {
+                                total_decls: total,
+                                hits: total,
+                                misses: 0,
+                                rechecked_decls: 0,
+                                cone_decls: 0,
+                                slice_decls_checked: 0,
+                                manifest_hit: true,
+                                delta_reused_decls: 0,
+                                full_fallback: false,
+                                tree_sha256: Some(hex32(&pd.tree_sha)),
+                                hash_mode: Some(report_mode),
+                                phases,
+                            },
+                        ));
+                    }
+                    phases.manifest_ns = tm.elapsed().as_nanos() as u64;
+                    return self.check_bin_with_tree(pd.bin, pd.tree_sha, pd.lin_sha, args, worker, phases);
+                }
             }
         }
 
@@ -1356,9 +1631,10 @@ impl DeclCacheStore {
         mut phases: DeclCachePhases,
     ) -> Result<(CheckOutcome, Vec<String>, Option<String>, Option<String>, DeclCacheStats), String>
     {
-        // Skip linear `ir_sha256` when `--no-hash` is requested (tree_sha256 already
-        // covers 100% of file bytes cryptographically for the manifest key!).
-        let need_lin = !args.no_hash;
+        // Default `decl_cache` / `serve` path uses deterministic parallel `tree_sha256`
+        // (no 26 ms sequential linear SHA-256 unless `--hash linear` is explicitly requested).
+        let want_lin = !args.no_hash && args.hash_mode == HashMode::Linear;
+        let report_mode = if want_lin { "linear" } else { "tree" };
         let (ir_sha_opt, oc, axioms, first_err, mut stats) = if let Some(s) = lin_sha {
             let tv = Instant::now();
             let view = jobs::validate(&bin)?;
@@ -1370,7 +1646,7 @@ impl DeclCacheStore {
                 .filter(|&n| n != 0)
                 .map(|n| format_ir_name(&view, n));
             (Some(s), oc, axioms, first_err, stats)
-        } else if !need_lin {
+        } else if !want_lin {
             let tv = Instant::now();
             let view = jobs::validate(&bin)?;
             phases.validate_ns = tv.elapsed().as_nanos() as u64;
@@ -1445,17 +1721,23 @@ impl DeclCacheStore {
                 (Some(lin), oc, axioms, first_err, stats)
             }
         };
-        if self.keep_prev && oc.accepted {
-            if let Some(ref mut p) = self.prev {
-                p.bin = bin;
+        if self.keep_prev {
+            if oc.accepted {
+                if let (Some(ref mut p), Some(co)) = (&mut self.prev, SectionOffsets::from_bin(&bin))
+                {
+                    p.sections = split_sections(&bin, &co);
+                    p.off = co;
+                }
             }
+            self.scratch_bin = bin;
         }
-        let sha_out = if args.no_hash {
+        let sha_out = if args.no_hash || args.hash_mode == HashMode::Tree {
             None
         } else {
             ir_sha_opt.as_ref().map(hex32)
         };
-        let _ = &mut stats;
+        stats.tree_sha256 = Some(hex32(&tree_sha));
+        stats.hash_mode = Some(report_mode);
         Ok((oc, axioms, sha_out, first_err, stats))
     }
 
@@ -1470,10 +1752,20 @@ impl DeclCacheStore {
         let ts = Instant::now();
         let (t, lin_opt) = compute_tree_sha_bytes(&bin, args.jobs);
         phases.file_sha_ns += ts.elapsed().as_nanos() as u64;
+        let want_lin = !args.no_hash && args.hash_mode == HashMode::Linear;
+        let report_mode = if want_lin { "linear" } else { "tree" };
         let tm = Instant::now();
         if let Some(mrec) = self.load_manifest(&t, args) {
             phases.manifest_ns += tm.elapsed().as_nanos() as u64;
-            let sha_out = (!args.no_hash).then(|| hex32(&lin_opt.unwrap_or(mrec.ir_sha)));
+            let sha_out = if args.no_hash || args.hash_mode == HashMode::Tree {
+                None
+            } else if want_lin {
+                Some(hex32(&lin_opt.unwrap_or(mrec.ir_sha)))
+            } else {
+                lin_opt
+                    .or_else(|| mrec.has_ir_sha.then_some(mrec.ir_sha))
+                    .map(|s| hex32(&s))
+            };
             let oc = Self::manifest_outcome(&mrec, args);
             let total = mrec.total_decls as usize;
             return Ok((
@@ -1491,6 +1783,8 @@ impl DeclCacheStore {
                     manifest_hit: true,
                     delta_reused_decls: 0,
                     full_fallback: false,
+                    tree_sha256: Some(hex32(&t)),
+                    hash_mode: Some(report_mode),
                     phases,
                 },
             ));
@@ -1513,9 +1807,648 @@ impl DeclCacheStore {
             seq: AtomicU64::new(self.seq.fetch_add(1, Ordering::Relaxed)),
             keep_prev: false,
             prev: None,
+            scratch_bin: Vec::new(),
+            hash_pool: HashPool::default(),
+            shard_cache: std::array::from_fn(|_| None),
         };
         let (oc, ax, st) = store.check_inner(view, None, None, args, worker, DeclCachePhases::default())?;
         Ok((oc, ax, st))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_append_only_check(
+        &mut self,
+        slabs: &delta::SlabSet,
+        tree_sha: [u8; 32],
+        cur_hdr: IrHeader,
+        cur_off: &SectionOffsets,
+        args: &Args<'_>,
+        worker: &mut jobs::Worker,
+        phases: &mut DeclCachePhases,
+    ) -> Result<
+        Option<(
+            CheckOutcome,
+            Vec<String>,
+            Option<String>,
+            Option<String>,
+            DeclCacheStats,
+        )>,
+        String,
+    > {
+        if cur_hdr.n_exprs > args.budget {
+            return Ok(None);
+        }
+        let prev_ref = self.prev.as_ref().unwrap();
+        let prev_hdr = prev_ref.header;
+        let prev_counts = section_counts(&prev_hdr);
+        let prev_lens = prev_ref.section_lens();
+        let tails = slabs.extract_tails(cur_off, &prev_lens);
+        let prev_sections = std::array::from_fn(|i| Arc::clone(&prev_ref.sections[i]));
+
+        // 1. Validate ONLY the newly appended tail bytes of all 10 tables.
+        let tv = Instant::now();
+        let mut overlay = SectionOverlay::new(&prev_sections, &tails, &prev_hdr, cur_hdr);
+        let Ok(tail_lbr) = overlay.validate_tail(&prev_ref.expr_lbr) else {
+            phases.validate_ns += tv.elapsed().as_nanos() as u64;
+            return Ok(None); // Fail closed to full `jobs::validate(&bin)`!
+        };
+        phases.validate_ns += tv.elapsed().as_nanos() as u64;
+
+        let src = IrSrc::Overlay(&overlay);
+
+        // 2. Fail closed to full `valid_prelude` if tail introduces a prelude root or binds
+        //    any symbol under any root appearing in `Prelude.table`.
+        let tp = Instant::now();
+        let (touches_prelude, new_has_prelude_root) =
+            tail_might_touch_prelude(src, prev_hdr.n_names, prev_hdr.n_decls, prev_ref.has_prelude_root);
+        phases.prelude_ns += tp.elapsed().as_nanos() as u64;
+        if touches_prelude {
+            return Ok(None);
+        }
+
+        let n_prev_decls = prev_hdr.n_decls as usize;
+        let n_cur_decls = cur_hdr.n_decls as usize;
+        let n_prev_names = prev_hdr.n_names as usize;
+        let n_prev_levels = prev_hdr.n_levels as usize;
+
+        // 3. Extend name & level hashes for the tail only (zero copy of unchanged hashes!).
+        let tn = Instant::now();
+        let mut new_name_hashes = Vec::with_capacity((cur_hdr.n_names - prev_hdr.n_names) as usize);
+        let mut hbuf = Vec::with_capacity(256);
+        for i in prev_hdr.n_names..cur_hdr.n_names {
+            hbuf.clear();
+            match src.name(i).unwrap() {
+                NameRef::Anon => hbuf.push(0u8),
+                NameRef::Str { parent, seg } => {
+                    let ph = if (parent as usize) < n_prev_names {
+                        &prev_ref.name_hashes[parent as usize]
+                    } else {
+                        &new_name_hashes[(parent as usize) - n_prev_names]
+                    };
+                    hbuf.push(1u8);
+                    hbuf.extend_from_slice(ph);
+                    hbuf.extend_from_slice(&(seg.len() as u32).to_le_bytes());
+                    hbuf.extend_from_slice(seg.as_bytes());
+                }
+                NameRef::Num { parent, num } => {
+                    let ph = if (parent as usize) < n_prev_names {
+                        &prev_ref.name_hashes[parent as usize]
+                    } else {
+                        &new_name_hashes[(parent as usize) - n_prev_names]
+                    };
+                    hbuf.push(2u8);
+                    hbuf.extend_from_slice(ph);
+                    hbuf.extend_from_slice(&num.to_le_bytes());
+                }
+            }
+            new_name_hashes.push(sha256_bytes(&hbuf));
+        }
+        phases.name_hash_ns = tn.elapsed().as_nanos() as u64;
+
+        let name_hash_at = |nm: u32| -> [u8; 32] {
+            let idx = nm as usize;
+            if idx < n_prev_names {
+                prev_ref.name_hashes[idx]
+            } else {
+                new_name_hashes[idx - n_prev_names]
+            }
+        };
+
+        let tl = Instant::now();
+        let mut new_level_hashes =
+            Vec::with_capacity((cur_hdr.n_levels - prev_hdr.n_levels) as usize);
+        let level_hash_at = |lv: u32, tail: &[[u8; 32]]| -> [u8; 32] {
+            let idx = lv as usize;
+            if idx < n_prev_levels {
+                prev_ref.level_hashes[idx]
+            } else {
+                tail[idx - n_prev_levels]
+            }
+        };
+        for i in prev_hdr.n_levels..cur_hdr.n_levels {
+            hbuf.clear();
+            match src.level(i).unwrap() {
+                LevelRef::Zero => hbuf.push(0),
+                LevelRef::Succ(a) => {
+                    let ha = level_hash_at(a, &new_level_hashes);
+                    hbuf.push(1);
+                    hbuf.extend_from_slice(&ha);
+                }
+                LevelRef::Max(a, b) => {
+                    let ha = level_hash_at(a, &new_level_hashes);
+                    let hb = level_hash_at(b, &new_level_hashes);
+                    hbuf.push(2);
+                    hbuf.extend_from_slice(&ha);
+                    hbuf.extend_from_slice(&hb);
+                }
+                LevelRef::IMax(a, b) => {
+                    let ha = level_hash_at(a, &new_level_hashes);
+                    let hb = level_hash_at(b, &new_level_hashes);
+                    hbuf.push(3);
+                    hbuf.extend_from_slice(&ha);
+                    hbuf.extend_from_slice(&hb);
+                }
+                LevelRef::Param(nm) => {
+                    hbuf.push(4);
+                    hbuf.extend_from_slice(&name_hash_at(nm));
+                }
+            }
+            new_level_hashes.push(sha256_bytes(&hbuf));
+        }
+        phases.level_hash_ns = tl.elapsed().as_nanos() as u64;
+
+        // 4. Hash ONLY appended tail decls (`prev.n_decls..cur.n_decls`).
+        let td = Instant::now();
+        let compat_lean4 = args.compat.is_lean4();
+        let budget = args.budget;
+        let memo_pow2 = args.config.memo_pow2;
+        let exe_sha = self.exe_sha;
+        let n_tail_decls = n_cur_decls - n_prev_decls;
+        let mut tail_self_hashes = Vec::with_capacity(n_tail_decls);
+        let mut tail_merkle = Vec::with_capacity(n_tail_decls);
+        let mut tail_deps = Vec::with_capacity(n_tail_decls);
+        let mut tail_raw_deps = Vec::with_capacity(n_tail_decls);
+        let mut tail_lit_flags = Vec::with_capacity(n_tail_decls);
+        let mut tail_bounds = Vec::with_capacity(n_tail_decls);
+        let mut added_owners: Vec<([u8; 32], usize)> = Vec::new();
+        let mut temp_owners: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut nat_owner = prev_ref.nat_owner;
+        let mut str_owners_extra: Vec<usize> = Vec::new();
+        let mut eq_owner = prev_ref.eq_owner;
+        let mut quot_owner = prev_ref.quot_owner;
+        let mut bool_owner = prev_ref.bool_owner;
+
+        let mut seen = SeenTable::sparse(4096);
+        let mut estack = Vec::with_capacity(128);
+        let mut dbuf = Vec::with_capacity(16_384);
+        let mut has_dup = false;
+
+        let lookup_owner = |h: &[u8; 32], temp: &HashMap<[u8; 32], usize>| -> Option<usize> {
+            temp.get(h).or_else(|| prev_ref.owner_by_hash.get(h)).copied()
+        };
+
+        for local in 0..n_tail_decls {
+            let i = n_prev_decls + local;
+            let (sh, raw_deps_i, lit_flags_i, b) = hash_one_decl_src(
+                src,
+                Some(&overlay),
+                &name_hash_at,
+                &|lv| level_hash_at(lv, &new_level_hashes),
+                &exe_sha,
+                compat_lean4,
+                budget,
+                memo_pow2,
+                i as u32,
+                &mut seen,
+                &mut estack,
+                &mut dbuf,
+            );
+            let mut dep_set = BTreeSet::new();
+            for &nm in &raw_deps_i {
+                if let Some(owner) = lookup_owner(&name_hash_at(nm), &temp_owners) {
+                    if owner < i {
+                        dep_set.insert(owner);
+                    }
+                }
+            }
+            if lit_flags_i & 1 != 0 {
+                if let Some(o) = nat_owner {
+                    if o < i {
+                        dep_set.insert(o);
+                    }
+                }
+            }
+            if lit_flags_i & 2 != 0 {
+                for &o in prev_ref.str_owners.iter().chain(&str_owners_extra) {
+                    if o < i {
+                        dep_set.insert(o);
+                    }
+                }
+            }
+            if lit_flags_i & 4 != 0 {
+                if let Some(o) = eq_owner {
+                    if o < i {
+                        dep_set.insert(o);
+                    }
+                }
+            }
+            if lit_flags_i & 8 != 0 {
+                if let Some(o) = quot_owner {
+                    if o < i {
+                        dep_set.insert(o);
+                    }
+                }
+            }
+            if lit_flags_i & 16 != 0 {
+                if let Some(o) = bool_owner {
+                    if o < i {
+                        dep_set.insert(o);
+                    }
+                }
+            }
+            let dep_vec: Vec<usize> = dep_set.into_iter().collect();
+            let mut dep_hashes: Vec<[u8; 32]> = dep_vec
+                .iter()
+                .map(|&j| {
+                    if j < n_prev_decls {
+                        prev_ref.merkle[j]
+                    } else {
+                        tail_merkle[j - n_prev_decls]
+                    }
+                })
+                .collect();
+            dep_hashes.sort_unstable();
+            let mut ctx = Context::new(&SHA256);
+            ctx.update(b"MK");
+            ctx.update(&sh);
+            ctx.update(&(dep_hashes.len() as u32).to_le_bytes());
+            for dh in &dep_hashes {
+                ctx.update(dh);
+            }
+            let mk: [u8; 32] = ctx.finish().as_ref().try_into().unwrap();
+            tail_self_hashes.push(sh);
+            tail_merkle.push(mk);
+            tail_deps.push(dep_vec);
+            tail_raw_deps.push(raw_deps_i);
+            tail_lit_flags.push(lit_flags_i);
+            tail_bounds.push(b);
+
+            let mut reg_nm = |nm: u32| {
+                let nh = name_hash_at(nm);
+                if lookup_owner(&nh, &temp_owners).is_some() {
+                    has_dup = true;
+                } else {
+                    temp_owners.insert(nh, i);
+                    added_owners.push((nh, i));
+                }
+                if src.name_matches_path(nm, &["Nat"]) {
+                    nat_owner = Some(i);
+                } else if src.name_matches_path(nm, &["String"])
+                    || src.name_matches_path(nm, &["String", "ofList"])
+                    || src.name_matches_path(nm, &["String", "mk"])
+                    || src.name_matches_path(nm, &["Char", "ofNat"])
+                {
+                    str_owners_extra.push(i);
+                } else if src.name_matches_path(nm, &["Eq"]) {
+                    eq_owner = Some(i);
+                } else if src.name_matches_path(nm, &["Bool"]) {
+                    bool_owner = Some(i);
+                }
+            };
+            match src.decl(i as u32).unwrap() {
+                DeclRef::Axiom { name, .. }
+                | DeclRef::Def { name, .. }
+                | DeclRef::Thm { name, .. }
+                | DeclRef::Opaque { name, .. } => reg_nm(name),
+                DeclRef::Quot => {
+                    quot_owner = Some(i);
+                    for path in [&["Quot"][..], &["Quot", "mk"], &["Quot", "lift"], &["Quot", "ind"]]
+                    {
+                        let mut cur = name_hash_at(0);
+                        let mut buf = Vec::with_capacity(64);
+                        for seg in path {
+                            buf.clear();
+                            buf.push(1u8);
+                            buf.extend_from_slice(&cur);
+                            buf.extend_from_slice(&(seg.len() as u32).to_le_bytes());
+                            buf.extend_from_slice(seg.as_bytes());
+                            cur = sha256_bytes(&buf);
+                        }
+                        if lookup_owner(&cur, &temp_owners).is_some() {
+                            has_dup = true;
+                        } else {
+                            temp_owners.insert(cur, i);
+                            added_owners.push((cur, i));
+                        }
+                    }
+                }
+                DeclRef::Induct {
+                    ind_type_start,
+                    ind_type_len,
+                    ..
+                } => {
+                    let mut buf = Vec::with_capacity(64);
+                    let mut rec_hashes = Vec::with_capacity(ind_type_len as usize);
+                    for t in 0..ind_type_len {
+                        let it = src.ind_type(ind_type_start + t).unwrap();
+                        reg_nm(it.name);
+                        for c in 0..it.ctor_len {
+                            let ctor = src.ind_ctor(it.ctor_start + c).unwrap();
+                            reg_nm(ctor.name);
+                        }
+                        buf.clear();
+                        buf.push(1u8);
+                        buf.extend_from_slice(&name_hash_at(it.name));
+                        buf.extend_from_slice(&3u32.to_le_bytes());
+                        buf.extend_from_slice(b"rec");
+                        rec_hashes.push(sha256_bytes(&buf));
+                    }
+                    drop(reg_nm);
+                    for rec_h in rec_hashes {
+                        if lookup_owner(&rec_h, &temp_owners).is_none() {
+                            temp_owners.insert(rec_h, i);
+                            added_owners.push((rec_h, i));
+                        }
+                    }
+                }
+                DeclRef::MutualDef {
+                    mut_def_start,
+                    mut_def_len,
+                } => {
+                    for m in 0..mut_def_len {
+                        let md = src.mut_def(mut_def_start + m).unwrap();
+                        reg_nm(md.name);
+                    }
+                }
+            }
+            if has_dup {
+                phases.decl_hash_ns = td.elapsed().as_nanos() as u64;
+                return Ok(None); // Fail closed to full validate + full check!
+            }
+        }
+        phases.decl_hash_ns = td.elapsed().as_nanos() as u64;
+
+        // 5. Incremental axioms scan (ONLY new tail decls!).
+        let ta = Instant::now();
+        let mut new_axioms: Vec<String> = Vec::new();
+        let mut new_axiom_count = prev_ref.axiom_count;
+        let mut new_any_sorry = prev_ref.any_sorry;
+        for i in n_prev_decls..n_cur_decls {
+            if let Some(DeclRef::Axiom { name, .. }) = src.decl(i as u32) {
+                new_axiom_count = new_axiom_count.saturating_add(1);
+                if src.name_matches_path(name, &["sorryAx"]) {
+                    new_any_sorry = true;
+                }
+                if name != 0 {
+                    new_axioms.push(src.format_name(name));
+                }
+            }
+        }
+        let all_axioms = if new_axioms.is_empty() {
+            prev_ref.axioms_vec.clone()
+        } else {
+            let mut s = prev_ref.axioms.clone();
+            for a in &new_axioms {
+                s.insert(a.clone());
+            }
+            s.into_iter().collect()
+        };
+        phases.axioms_ns = ta.elapsed().as_nanos() as u64;
+
+        // 6. Check in-memory stamp-verified shard cache (zero disk re-reads on warm cache!).
+        let tr = Instant::now();
+        // Refresh only shards touched by this module (stamp stat is ~2-3 us per shard).
+        let mut needed_shards = [false; NUM_SHARDS];
+        for h in prev_ref.merkle.iter().chain(&tail_merkle) {
+            needed_shards[(h[0] as usize) & (NUM_SHARDS - 1)] = true;
+        }
+        for sh in 0..NUM_SHARDS {
+            if needed_shards[sh] {
+                let _ = self.load_shard_cached(sh);
+            }
+        }
+        let prev_ref = self.prev.as_ref().unwrap();
+        let mut is_hit = vec![false; n_cur_decls];
+        let mut hit_count = 0usize;
+        let mut dirty = Vec::new();
+        let check_rec = |m: [u8; 32], sh: [u8; 32], dep_len: usize| -> bool {
+            let shard = (m[0] as usize) & (NUM_SHARDS - 1);
+            self.shard_cache[shard]
+                .as_ref()
+                .and_then(|(_, map)| map.get(&m))
+                .is_some_and(|rec| {
+                    rec.merkle == m
+                        && rec.self_hash == sh
+                        && rec.exe_sha == exe_sha
+                        && rec.compat_lean4 == compat_lean4
+                        && rec.rule_flags == 0
+                        && rec.budget == budget
+                        && rec.memo_pow2 == memo_pow2
+                        && rec.dep_count == dep_len as u32
+                        && rec.accepted
+                })
+        };
+        for i in 0..n_prev_decls {
+            if check_rec(prev_ref.merkle[i], prev_ref.self_hashes[i], prev_ref.deps[i].len()) {
+                is_hit[i] = true;
+                hit_count += 1;
+            } else {
+                dirty.push(i);
+            }
+        }
+        for local in 0..n_tail_decls {
+            let i = n_prev_decls + local;
+            if check_rec(tail_merkle[local], tail_self_hashes[local], tail_deps[local].len()) {
+                is_hit[i] = true;
+                hit_count += 1;
+            } else {
+                dirty.push(i);
+            }
+        }
+        phases.bucket_read_ns = tr.elapsed().as_nanos() as u64;
+
+        if hit_count == 0 && !dirty.is_empty() {
+            return Ok(None); // Let full path handle 0-hit module cleanly.
+        }
+
+        let mut cone_decls = 0usize;
+        let mut slice_decls_checked = 0usize;
+        let mut peak = cur_hdr.n_exprs;
+        let mut slice_oc_opt = None;
+
+        if !dirty.is_empty() {
+            let mut in_cone = vec![false; n_cur_decls];
+            let mut stack = dirty.clone();
+            while let Some(d) = stack.pop() {
+                if in_cone[d] {
+                    continue;
+                }
+                in_cone[d] = true;
+                let dep_slice = if d < n_prev_decls {
+                    prev_ref.deps[d].as_slice()
+                } else {
+                    tail_deps[d - n_prev_decls].as_slice()
+                };
+                for &dep in dep_slice {
+                    if !in_cone[dep] {
+                        stack.push(dep);
+                    }
+                }
+            }
+            cone_decls = in_cone.iter().filter(|&&x| x).count();
+
+            let ts = Instant::now();
+            let slice_bytes = build_minimal_slice_src(src, &in_cone, &is_hit, cone_decls);
+            phases.slice_build_ns = ts.elapsed().as_nanos() as u64;
+            let tv = Instant::now();
+            let slice_view = jobs::validate(&slice_bytes)?;
+            phases.slice_validate_ns = tv.elapsed().as_nanos() as u64;
+            let tc = Instant::now();
+            let slice_oc = worker.check(&slice_view, args);
+            phases.slice_check_ns = tc.elapsed().as_nanos() as u64;
+            if !slice_oc.accepted {
+                return Ok(None); // Fail closed to full `jobs::validate` + full check!
+            }
+            slice_decls_checked = slice_oc.decls_checked as usize;
+            peak = slice_oc.arena_words_peak.max(cur_hdr.n_exprs);
+            slice_oc_opt = Some(slice_oc);
+        }
+
+        // 7. Persist dirty records + manifest atomically (and update in-memory shard cache).
+        let tw = Instant::now();
+        if !dirty.is_empty() {
+            let updates: Vec<DeclRecord> = dirty
+                .iter()
+                .map(|&i| {
+                    let (mk, sh, dlen) = if i < n_prev_decls {
+                        (prev_ref.merkle[i], prev_ref.self_hashes[i], prev_ref.deps[i].len())
+                    } else {
+                        let l = i - n_prev_decls;
+                        (tail_merkle[l], tail_self_hashes[l], tail_deps[l].len())
+                    };
+                    DeclRecord {
+                        merkle: mk,
+                        self_hash: sh,
+                        exe_sha,
+                        compat_lean4,
+                        rule_flags: 0,
+                        budget,
+                        memo_pow2,
+                        dep_count: dlen as u32,
+                        accepted: true,
+                        has_sorry_ax: decl_is_sorry_axiom_src(src, i as u32),
+                    }
+                })
+                .collect();
+            self.store_records(updates)?;
+        }
+        let mrec = ManifestRecord {
+            tree_sha,
+            ir_sha: [0u8; 32],
+            exe_sha,
+            compat_lean4,
+            accepted: true,
+            has_sorry_ax: new_any_sorry,
+            has_ir_sha: false,
+            rule_flags: 0,
+            budget,
+            memo_pow2,
+            total_decls: cur_hdr.n_decls,
+            arena_words_peak: peak,
+            used_axioms_count: new_axiom_count,
+            axioms: all_axioms.clone(),
+        };
+        self.store_manifest(&mrec)?;
+        phases.bucket_write_ns = tw.elapsed().as_nanos() as u64;
+
+        // 8. Commit delta onto `self.prev` in place (O(delta) bytes, ZERO 10.96 MB copy!).
+        drop(overlay);
+        drop(prev_sections);
+        if let Some(ref mut p) = self.prev {
+            for sec in 0..NUM_SECTIONS {
+                if !tails[sec].is_empty() {
+                    Arc::make_mut(&mut p.sections[sec]).extend_from_slice(&tails[sec]);
+                }
+            }
+            p.header = cur_hdr;
+            p.off = section_offsets_from_header(&cur_hdr);
+            p.expr_lbr.extend_from_slice(&tail_lbr);
+            p.has_prelude_root = new_has_prelude_root;
+            p.name_hashes.extend(new_name_hashes);
+            p.level_hashes.extend(new_level_hashes);
+            p.self_hashes.extend(tail_self_hashes);
+            p.merkle.extend(tail_merkle);
+            p.deps.extend(tail_deps);
+            p.raw_deps.extend(tail_raw_deps);
+            p.lit_flags.extend(tail_lit_flags);
+            p.bounds.extend(tail_bounds);
+            for (k, v) in added_owners {
+                p.owner_by_hash.insert(k, v);
+            }
+            p.nat_owner = nat_owner;
+            p.str_owners.extend(str_owners_extra);
+            p.eq_owner = eq_owner;
+            p.quot_owner = quot_owner;
+            p.bool_owner = bool_owner;
+            for a in new_axioms {
+                p.axioms.insert(a);
+            }
+            p.axioms_vec = all_axioms.clone();
+            p.axiom_count = new_axiom_count;
+            p.any_sorry = new_any_sorry;
+            let _ = prev_counts;
+        }
+
+        let oc = if let Some(s) = slice_oc_opt {
+            CheckOutcome {
+                accepted: true,
+                arena_words_budget: budget,
+                arena_words_peak: peak,
+                decls_checked: cur_hdr.n_decls,
+                exprs_visited: s.exprs_visited,
+                error_kind: None,
+                ir_error: None,
+                first_error_decl_idx: None,
+                first_error_name_idx: None,
+                has_sorry_ax: new_any_sorry,
+                memo_pow2,
+                memo_hits: s.memo_hits,
+                memo_misses: s.memo_misses,
+                memo_evictions: s.memo_evictions,
+                whnf_hits: s.whnf_hits,
+                whnf_misses: s.whnf_misses,
+                whnf_evictions: s.whnf_evictions,
+                infer_hits: s.infer_hits,
+                infer_misses: s.infer_misses,
+                infer_evictions: s.infer_evictions,
+                used_axioms_count: new_axiom_count,
+            }
+        } else {
+            CheckOutcome {
+                accepted: true,
+                arena_words_budget: budget,
+                arena_words_peak: peak,
+                decls_checked: cur_hdr.n_decls,
+                exprs_visited: 0,
+                error_kind: None,
+                ir_error: None,
+                first_error_decl_idx: None,
+                first_error_name_idx: None,
+                has_sorry_ax: new_any_sorry,
+                memo_pow2,
+                memo_hits: 0,
+                memo_misses: 0,
+                memo_evictions: 0,
+                whnf_hits: 0,
+                whnf_misses: 0,
+                whnf_evictions: 0,
+                infer_hits: 0,
+                infer_misses: 0,
+                infer_evictions: 0,
+                used_axioms_count: new_axiom_count,
+            }
+        };
+
+        Ok(Some((
+            oc,
+            all_axioms,
+            None,
+            None,
+            DeclCacheStats {
+                total_decls: n_cur_decls,
+                hits: hit_count,
+                misses: dirty.len(),
+                rechecked_decls: dirty.len(),
+                cone_decls,
+                slice_decls_checked,
+                manifest_hit: false,
+                delta_reused_decls: n_prev_decls,
+                full_fallback: false,
+                tree_sha256: Some(hex32(&tree_sha)),
+                hash_mode: Some("tree"),
+                phases: phases.clone(),
+            },
+        )))
     }
 
     fn check_inner(
@@ -1588,6 +2521,7 @@ impl DeclCacheStore {
         }
 
         // Prepare optional byte-prefix delta reuse against previous resident module.
+        let t_cmp = Instant::now();
         let cur_off = raw_bin.and_then(SectionOffsets::from_bin);
         let prev_match = match (&self.prev, raw_bin, &cur_off) {
             (Some(p), Some(cb), Some(co))
@@ -1596,10 +2530,11 @@ impl DeclCacheStore {
                     && p.budget == args.budget
                     && p.memo_pow2 == args.config.memo_pow2 =>
             {
-                Some((p, CommonPrefixes::compute(&p.bin, &p.off, cb, co)))
+                Some((p, CommonPrefixes::compute_sections(&p.sections, cb, co)))
             }
             _ => None,
         };
+        phases.prefix_cmp_ns += t_cmp.elapsed().as_nanos() as u64;
 
         let t0 = Instant::now();
         let name_hashes = match &prev_match {
@@ -1651,45 +2586,22 @@ impl DeclCacheStore {
                     manifest_hit: false,
                     delta_reused_decls: delta_reused,
                     full_fallback: true,
+                    tree_sha256: None,
+                    hash_mode: None,
                     phases,
                 },
             ));
         }
 
-        // Load only the shards (0..16) referenced by decl Merkle keys.
+        // Load only the shards (0..16) referenced by decl Merkle keys (stamp-verified cache!).
         let t0 = Instant::now();
         let mut needed_shards = [false; NUM_SHARDS];
         for h in &plan.merkle {
             needed_shards[(h[0] as usize) & (NUM_SHARDS - 1)] = true;
         }
         let shard_list: Vec<usize> = (0..NUM_SHARDS).filter(|&s| needed_shards[s]).collect();
-        let mut loaded: HashMap<[u8; 32], DeclRecord> = HashMap::with_capacity(n_decls * 2);
-        if shard_list.len() >= 4 && args.jobs > 1 {
-            let this: &Self = self;
-            let threads = args.jobs.min(4);
-            let chunk = (shard_list.len() + threads - 1) / threads;
-            let parts: Vec<Vec<([u8; 32], DeclRecord)>> = thread::scope(|s| {
-                let handles: Vec<_> = shard_list
-                    .chunks(chunk)
-                    .map(|slice| {
-                        s.spawn(move || {
-                            let mut local = Vec::new();
-                            for &sh in slice {
-                                local.extend(this.load_shard(sh));
-                            }
-                            local
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for part in parts {
-                loaded.extend(part);
-            }
-        } else {
-            for sh in shard_list {
-                loaded.extend(self.load_shard(sh));
-            }
+        for &sh in &shard_list {
+            let _ = self.load_shard_cached(sh);
         }
         phases.bucket_read_ns = t0.elapsed().as_nanos() as u64;
 
@@ -1698,17 +2610,21 @@ impl DeclCacheStore {
         let mut dirty = Vec::new();
         for i in 0..n_decls {
             let m = plan.merkle[i];
-            let valid = loaded.get(&m).is_some_and(|rec| {
-                rec.merkle == m
-                    && rec.self_hash == plan.self_hash[i]
-                    && rec.exe_sha == self.exe_sha
-                    && rec.compat_lean4 == args.compat.is_lean4()
-                    && rec.rule_flags == 0
-                    && rec.budget == args.budget
-                    && rec.memo_pow2 == args.config.memo_pow2
-                    && rec.dep_count == plan.deps[i].len() as u32
-                    && rec.accepted
-            });
+            let shard = (m[0] as usize) & (NUM_SHARDS - 1);
+            let valid = self.shard_cache[shard]
+                .as_ref()
+                .and_then(|(_, map)| map.get(&m))
+                .is_some_and(|rec| {
+                    rec.merkle == m
+                        && rec.self_hash == plan.self_hash[i]
+                        && rec.exe_sha == self.exe_sha
+                        && rec.compat_lean4 == args.compat.is_lean4()
+                        && rec.rule_flags == 0
+                        && rec.budget == args.budget
+                        && rec.memo_pow2 == args.config.memo_pow2
+                        && rec.dep_count == plan.deps[i].len() as u32
+                        && rec.accepted
+                });
             if valid {
                 is_hit[i] = true;
                 hit_count += 1;
@@ -1717,22 +2633,34 @@ impl DeclCacheStore {
             }
         }
 
+        let ta = Instant::now();
         let (all_axioms, all_axiom_count, any_sorry) = collect_module_axioms(view);
+        phases.axioms_ns = ta.elapsed().as_nanos() as u64;
 
         let exe_sha = self.exe_sha;
         let keep_prev = self.keep_prev;
         let save_prev = |slot: &mut Option<PrevModuleState>,
                          plan: DeclPlan,
                          name_hashes: Vec<[u8; 32]>,
-                         level_hashes: Vec<[u8; 32]>| {
+                         level_hashes: Vec<[u8; 32]>,
+                         all_axioms_v: &[String],
+                         all_axiom_count_v: u32,
+                         any_sorry_v: bool| {
             if keep_prev {
-                if let (Some(_cb), Some(co)) = (raw_bin, cur_off) {
+                if let (Some(cb), Some(co)) = (raw_bin, cur_off) {
+                    let sections = split_sections(cb, &co);
+                    let expr_lbr = extract_expr_lbr(view);
+                    let has_prelude_root = view_has_prelude_root(view);
+                    let axioms_set: BTreeSet<String> = all_axioms_v.iter().cloned().collect();
                     *slot = Some(PrevModuleState {
                         exe_sha,
                         compat_lean4: args.compat.is_lean4(),
                         budget: args.budget,
                         memo_pow2: args.config.memo_pow2,
-                        bin: Vec::new(), // populated by moving `bin` after `view` drops (zero copy!)
+                        header: *view.header(),
+                        sections,
+                        expr_lbr,
+                        has_prelude_root,
                         off: co,
                         name_hashes,
                         level_hashes,
@@ -1742,6 +2670,16 @@ impl DeclCacheStore {
                         raw_deps: plan.raw_deps,
                         lit_flags: plan.lit_flags,
                         bounds: plan.bounds,
+                        owner_by_hash: plan.owner_by_hash,
+                        nat_owner: plan.nat_owner,
+                        str_owners: plan.str_owners,
+                        eq_owner: plan.eq_owner,
+                        quot_owner: plan.quot_owner,
+                        bool_owner: plan.bool_owner,
+                        axioms: axioms_set,
+                        axioms_vec: all_axioms_v.to_vec(),
+                        axiom_count: all_axiom_count_v,
+                        any_sorry: any_sorry_v,
                     });
                 }
             }
@@ -1792,7 +2730,15 @@ impl DeclCacheStore {
                 infer_evictions: 0,
                 used_axioms_count: all_axiom_count,
             };
-            save_prev(&mut self.prev, plan, name_hashes, level_hashes);
+            save_prev(
+                &mut self.prev,
+                plan,
+                name_hashes,
+                level_hashes,
+                &all_axioms,
+                all_axiom_count,
+                any_sorry,
+            );
             return Ok((
                 oc,
                 all_axioms,
@@ -1806,6 +2752,8 @@ impl DeclCacheStore {
                     manifest_hit: false,
                     delta_reused_decls: delta_reused,
                     full_fallback: false,
+                    tree_sha256: None,
+                    hash_mode: None,
                     phases,
                 },
             ));
@@ -1853,7 +2801,15 @@ impl DeclCacheStore {
                     self.store_manifest(&mrec)?;
                 }
                 phases.bucket_write_ns = t0.elapsed().as_nanos() as u64;
-                save_prev(&mut self.prev, plan, name_hashes, level_hashes);
+                save_prev(
+                    &mut self.prev,
+                    plan,
+                    name_hashes,
+                    level_hashes,
+                    &all_axioms,
+                    all_axiom_count,
+                    any_sorry,
+                );
             }
             return Ok((
                 oc,
@@ -1868,6 +2824,8 @@ impl DeclCacheStore {
                     manifest_hit: false,
                     delta_reused_decls: delta_reused,
                     full_fallback: false,
+                    tree_sha256: None,
+                    hash_mode: None,
                     phases,
                 },
             ));
@@ -1917,6 +2875,8 @@ impl DeclCacheStore {
                     manifest_hit: false,
                     delta_reused_decls: delta_reused,
                     full_fallback: true,
+                    tree_sha256: None,
+                    hash_mode: None,
                     phases,
                 },
             ));
@@ -1984,7 +2944,15 @@ impl DeclCacheStore {
             infer_evictions: slice_oc.infer_evictions,
             used_axioms_count: all_axiom_count,
         };
-        save_prev(&mut self.prev, plan, name_hashes, level_hashes);
+        save_prev(
+            &mut self.prev,
+            plan,
+            name_hashes,
+            level_hashes,
+            &all_axioms,
+            all_axiom_count,
+            any_sorry,
+        );
         Ok((
             oc,
             all_axioms,
@@ -1998,6 +2966,8 @@ impl DeclCacheStore {
                 manifest_hit: false,
                 delta_reused_decls: delta_reused,
                 full_fallback: false,
+                tree_sha256: None,
+                hash_mode: None,
                 phases,
             },
         ))
@@ -2142,6 +3112,12 @@ struct DeclPlan {
     raw_deps: Vec<Vec<u32>>,
     lit_flags: Vec<u8>,
     bounds: Vec<DeclRefBounds>,
+    owner_by_hash: HashMap<[u8; 32], usize>,
+    nat_owner: Option<usize>,
+    str_owners: Vec<usize>,
+    eq_owner: Option<usize>,
+    quot_owner: Option<usize>,
+    bool_owner: Option<usize>,
     has_duplicate_decl: bool,
 }
 
@@ -2923,6 +3899,12 @@ fn compute_decl_hashes(
             raw_deps: raw_deps_out,
             lit_flags: lit_flags_out,
             bounds: bounds_out,
+            owner_by_hash,
+            nat_owner,
+            str_owners,
+            eq_owner,
+            quot_owner,
+            bool_owner,
             has_duplicate_decl,
         },
         delta_reused,
@@ -3512,3 +4494,888 @@ fn build_minimal_slice(
 
 #[allow(dead_code)]
 fn _unused_path(_: &Path) {}
+
+fn decl_is_sorry_axiom_src(src: IrSrc<'_>, idx: u32) -> bool {
+    matches!(src.decl(idx), Some(DeclRef::Axiom { name, .. }) if src.name_matches_path(name, &["sorryAx"]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_expr_dag_src(
+    buf: &mut Vec<u8>,
+    ctx: &mut Context,
+    src: IrSrc<'_>,
+    overlay: Option<&SectionOverlay<'_>>,
+    name_hash_at: &impl Fn(u32) -> [u8; 32],
+    level_hash_at: &impl Fn(u32) -> [u8; 32],
+    seen: &mut SeenTable,
+    next_expr_id: &mut u32,
+    estack: &mut Vec<(u32, bool)>,
+    raw_deps: &mut Vec<u32>,
+    lit_flags: &mut u8,
+    bounds: &mut DeclRefBounds,
+    root: u32,
+) {
+    estack.clear();
+    estack.push((root, false));
+    while let Some((idx, expanded)) = estack.pop() {
+        if let Some(id) = seen.get(idx) {
+            if !expanded {
+                buf.push(0xFE);
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
+            continue;
+        }
+        if !expanded {
+            bounds.track_expr(idx);
+            estack.push((idx, true));
+            match src.expr(idx).unwrap() {
+                ExprRef::BVar(_)
+                | ExprRef::Sort(_)
+                | ExprRef::Const { .. }
+                | ExprRef::LitNat(_)
+                | ExprRef::LitStr(_) => {}
+                ExprRef::App { fn_expr, arg_expr } => {
+                    estack.push((arg_expr, false));
+                    estack.push((fn_expr, false));
+                }
+                ExprRef::Lam { ty, body, .. } | ExprRef::Forall { ty, body, .. } => {
+                    estack.push((body, false));
+                    estack.push((ty, false));
+                }
+                ExprRef::Let { ty, val, body, .. } => {
+                    estack.push((body, false));
+                    estack.push((val, false));
+                    estack.push((ty, false));
+                }
+                ExprRef::Proj { struct_expr, .. } => {
+                    estack.push((struct_expr, false));
+                }
+            }
+        } else {
+            let id = *next_expr_id;
+            *next_expr_id += 1;
+            seen.insert(idx, id);
+            match src.expr(idx).unwrap() {
+                ExprRef::BVar(b) => {
+                    buf.push(0);
+                    buf.extend_from_slice(&b.to_le_bytes());
+                }
+                ExprRef::Sort(l) => {
+                    bounds.track_level(l);
+                    buf.push(1);
+                    buf.extend_from_slice(&level_hash_at(l));
+                }
+                ExprRef::Const {
+                    name,
+                    levels_start,
+                    levels_len,
+                } => {
+                    bounds.track_name(name);
+                    bounds.track_ll(levels_start + levels_len);
+                    raw_deps.push(name);
+                    buf.push(2);
+                    buf.extend_from_slice(&name_hash_at(name));
+                    buf.extend_from_slice(&levels_len.to_le_bytes());
+                    for j in 0..levels_len {
+                        let l = src.level_list_at(levels_start + j).unwrap();
+                        bounds.track_level(l);
+                        buf.extend_from_slice(&level_hash_at(l));
+                    }
+                }
+                ExprRef::App { .. } => buf.push(3),
+                ExprRef::Lam { bi, name, .. } => {
+                    bounds.track_name(name);
+                    buf.extend_from_slice(&[4, bi as u8]);
+                }
+                ExprRef::Forall { bi, name, .. } => {
+                    bounds.track_name(name);
+                    buf.extend_from_slice(&[5, bi as u8]);
+                }
+                ExprRef::Let { non_dep, name, .. } => {
+                    bounds.track_name(name);
+                    buf.extend_from_slice(&[6, u8::from(non_dep)]);
+                }
+                ExprRef::Proj {
+                    type_name,
+                    field_idx,
+                    ..
+                } => {
+                    bounds.track_name(type_name);
+                    raw_deps.push(type_name);
+                    buf.push(7);
+                    buf.extend_from_slice(&name_hash_at(type_name));
+                    buf.extend_from_slice(&field_idx.to_le_bytes());
+                }
+                ExprRef::LitNat(s) => {
+                    *lit_flags |= 1;
+                    buf.push(8);
+                    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(s.as_bytes());
+                    if let Some(ov) = overlay {
+                        bounds.track_str_end(ov.expr_str_end(idx));
+                    } else {
+                        bounds.track_str_end(u32::MAX);
+                    }
+                }
+                ExprRef::LitStr(s) => {
+                    *lit_flags |= 2;
+                    buf.push(9);
+                    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(s.as_bytes());
+                    if let Some(ov) = overlay {
+                        bounds.track_str_end(ov.expr_str_end(idx));
+                    } else {
+                        bounds.track_str_end(u32::MAX);
+                    }
+                }
+            }
+            if buf.len() >= 16_384 {
+                ctx.update(buf);
+                buf.clear();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_one_decl_src(
+    src: IrSrc<'_>,
+    overlay: Option<&SectionOverlay<'_>>,
+    name_hash_at: &impl Fn(u32) -> [u8; 32],
+    level_hash_at: &impl Fn(u32) -> [u8; 32],
+    exe_sha: &[u8; 32],
+    compat_lean4: bool,
+    budget: u32,
+    memo_pow2: u32,
+    idx: u32,
+    seen: &mut SeenTable,
+    estack: &mut Vec<(u32, bool)>,
+    buf: &mut Vec<u8>,
+) -> ([u8; 32], Vec<u32>, u8, DeclRefBounds) {
+    let mut ctx = Context::new(&SHA256);
+    seen.reset();
+    buf.clear();
+    buf.extend_from_slice(SCHEMA_TAG);
+    buf.extend_from_slice(exe_sha);
+    buf.push(u8::from(compat_lean4));
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&budget.to_le_bytes());
+    buf.extend_from_slice(&memo_pow2.to_le_bytes());
+    let mut raw_deps = Vec::new();
+    let mut lit_flags = 0u8;
+    let mut next_expr_id = 0u32;
+    let mut bounds = DeclRefBounds::default();
+
+    let push_lps = |buf: &mut Vec<u8>, bounds: &mut DeclRefBounds, start: u32, len: u32| {
+        bounds.track_nl(start + len);
+        buf.extend_from_slice(&len.to_le_bytes());
+        for j in 0..len {
+            let lp = src.name_list_at(start + j).unwrap();
+            bounds.track_name(lp);
+            buf.extend_from_slice(&name_hash_at(lp));
+        }
+    };
+
+    match src.decl(idx).unwrap() {
+        DeclRef::Axiom {
+            is_unsafe,
+            name,
+            lparams_start,
+            lparams_len,
+            ty,
+        } => {
+            bounds.track_name(name);
+            buf.extend_from_slice(&[10, u8::from(is_unsafe)]);
+            buf.extend_from_slice(&name_hash_at(name));
+            push_lps(buf, &mut bounds, lparams_start, lparams_len);
+            if src.name_matches_path(name, &["Quot", "sound"]) {
+                lit_flags |= 8;
+            }
+            hash_expr_dag_src(
+                buf, &mut ctx, src, overlay, name_hash_at, level_hash_at, seen,
+                &mut next_expr_id, estack, &mut raw_deps, &mut lit_flags, &mut bounds, ty,
+            );
+        }
+        DeclRef::Def {
+            safety,
+            hints,
+            name,
+            lparams_start,
+            lparams_len,
+            ty,
+            val,
+        } => {
+            bounds.track_name(name);
+            let (hk, hh) = (hints.kind_u32(), hints.height_u32());
+            buf.extend_from_slice(&[11, safety as u8]);
+            buf.extend_from_slice(&hk.to_le_bytes());
+            buf.extend_from_slice(&hh.to_le_bytes());
+            buf.extend_from_slice(&name_hash_at(name));
+            push_lps(buf, &mut bounds, lparams_start, lparams_len);
+            if src.name_matches_path(name, &["Nat", "beq"])
+                || src.name_matches_path(name, &["Nat", "ble"])
+            {
+                lit_flags |= 16;
+            }
+            for e in [ty, val] {
+                hash_expr_dag_src(
+                    buf, &mut ctx, src, overlay, name_hash_at, level_hash_at, seen,
+                    &mut next_expr_id, estack, &mut raw_deps, &mut lit_flags, &mut bounds, e,
+                );
+            }
+        }
+        DeclRef::Thm {
+            name,
+            lparams_start,
+            lparams_len,
+            ty,
+            val,
+        } => {
+            bounds.track_name(name);
+            buf.push(12);
+            buf.extend_from_slice(&name_hash_at(name));
+            push_lps(buf, &mut bounds, lparams_start, lparams_len);
+            for e in [ty, val] {
+                hash_expr_dag_src(
+                    buf, &mut ctx, src, overlay, name_hash_at, level_hash_at, seen,
+                    &mut next_expr_id, estack, &mut raw_deps, &mut lit_flags, &mut bounds, e,
+                );
+            }
+        }
+        DeclRef::Opaque {
+            is_unsafe,
+            name,
+            lparams_start,
+            lparams_len,
+            ty,
+            val,
+        } => {
+            bounds.track_name(name);
+            buf.extend_from_slice(&[13, u8::from(is_unsafe)]);
+            buf.extend_from_slice(&name_hash_at(name));
+            push_lps(buf, &mut bounds, lparams_start, lparams_len);
+            for e in [ty, val] {
+                hash_expr_dag_src(
+                    buf, &mut ctx, src, overlay, name_hash_at, level_hash_at, seen,
+                    &mut next_expr_id, estack, &mut raw_deps, &mut lit_flags, &mut bounds, e,
+                );
+            }
+        }
+        DeclRef::Quot => {
+            buf.push(14);
+            lit_flags |= 4;
+        }
+        DeclRef::Induct {
+            is_unsafe,
+            lparams_start,
+            lparams_len,
+            num_params,
+            ind_type_start,
+            ind_type_len,
+        } => {
+            bounds.max_it_end = bounds.max_it_end.max(ind_type_start + ind_type_len);
+            buf.extend_from_slice(&[15, u8::from(is_unsafe)]);
+            push_lps(buf, &mut bounds, lparams_start, lparams_len);
+            buf.extend_from_slice(&num_params.to_le_bytes());
+            buf.extend_from_slice(&ind_type_len.to_le_bytes());
+            for t in 0..ind_type_len {
+                let it = src.ind_type(ind_type_start + t).unwrap();
+                bounds.track_name(it.name);
+                bounds.max_ic_end = bounds.max_ic_end.max(it.ctor_start + it.ctor_len);
+                buf.extend_from_slice(&name_hash_at(it.name));
+                hash_expr_dag_src(
+                    buf, &mut ctx, src, overlay, name_hash_at, level_hash_at, seen,
+                    &mut next_expr_id, estack, &mut raw_deps, &mut lit_flags, &mut bounds, it.ty,
+                );
+                buf.extend_from_slice(&it.ctor_len.to_le_bytes());
+                for c in 0..it.ctor_len {
+                    let ctor = src.ind_ctor(it.ctor_start + c).unwrap();
+                    bounds.track_name(ctor.name);
+                    buf.extend_from_slice(&name_hash_at(ctor.name));
+                    hash_expr_dag_src(
+                        buf, &mut ctx, src, overlay, name_hash_at, level_hash_at, seen,
+                        &mut next_expr_id, estack, &mut raw_deps, &mut lit_flags, &mut bounds,
+                        ctor.ty,
+                    );
+                }
+            }
+        }
+        DeclRef::MutualDef {
+            mut_def_start,
+            mut_def_len,
+        } => {
+            bounds.max_md_end = bounds.max_md_end.max(mut_def_start + mut_def_len);
+            buf.push(16);
+            buf.extend_from_slice(&mut_def_len.to_le_bytes());
+            for m in 0..mut_def_len {
+                let md = src.mut_def(mut_def_start + m).unwrap();
+                bounds.track_name(md.name);
+                let (hk, hh) = (md.hints.kind_u32(), md.hints.height_u32());
+                buf.push(md.safety as u8);
+                buf.extend_from_slice(&hk.to_le_bytes());
+                buf.extend_from_slice(&hh.to_le_bytes());
+                buf.extend_from_slice(&name_hash_at(md.name));
+                push_lps(buf, &mut bounds, md.lparams_start, md.lparams_len);
+                for e in [md.ty, md.val] {
+                    hash_expr_dag_src(
+                        buf, &mut ctx, src, overlay, name_hash_at, level_hash_at, seen,
+                        &mut next_expr_id, estack, &mut raw_deps, &mut lit_flags, &mut bounds, e,
+                    );
+                }
+            }
+        }
+    }
+    if !buf.is_empty() {
+        ctx.update(buf);
+    }
+    let self_hash: [u8; 32] = ctx.finish().as_ref().try_into().unwrap();
+    (self_hash, raw_deps, lit_flags, bounds)
+}
+
+fn build_minimal_slice_src<'a>(
+    src: IrSrc<'a>,
+    in_cone: &[bool],
+    is_hit: &[bool],
+    cone_decls: usize,
+) -> Vec<u8> {
+    struct RawSliceBuilder<'a> {
+        src: IrSrc<'a>,
+        name_map: IdMap,
+        level_map: IdMap,
+        expr_map: IdMap,
+        str_bytes: Vec<u8>,
+        str_intern: HashMap<&'a [u8], (u32, u32)>,
+        names: Vec<(u8, u32, u64, u32)>,
+        levels: Vec<(u8, u32, u32)>,
+        level_lists: Vec<u32>,
+        name_lists: Vec<u32>,
+        exprs: Vec<(u8, u32, u32, u32, u32, u32)>,
+        ind_ctors: Vec<(u32, u32)>,
+        ind_types: Vec<(u32, u32, u32, u32)>,
+        mut_defs: Vec<(u32, u32, u32, u32, u32, u32, u32, u8)>,
+        decls: Vec<(u8, u32, u32, u32, u32, u32, u32, u32)>,
+    }
+    impl<'a> RawSliceBuilder<'a> {
+        fn new(src: IrSrc<'a>, sparse: bool) -> Self {
+            let (mut nm, mut lm, em) = if sparse {
+                (
+                    IdMap::Sparse(U32Map::default()),
+                    IdMap::Sparse(U32Map::default()),
+                    IdMap::Sparse(U32Map::default()),
+                )
+            } else {
+                (
+                    IdMap::Dense(vec![u32::MAX; src.n_names() as usize]),
+                    IdMap::Dense(vec![u32::MAX; src.n_levels() as usize]),
+                    IdMap::Dense(vec![u32::MAX; src.n_exprs() as usize]),
+                )
+            };
+            nm.set(0, 0);
+            lm.set(0, 0);
+            Self {
+                src,
+                name_map: nm,
+                level_map: lm,
+                expr_map: em,
+                str_bytes: Vec::new(),
+                str_intern: HashMap::new(),
+                names: vec![(0, 0, 0, 0)],
+                levels: vec![(0, 0, 0)],
+                level_lists: Vec::new(),
+                name_lists: Vec::new(),
+                exprs: Vec::new(),
+                ind_ctors: Vec::new(),
+                ind_types: Vec::new(),
+                mut_defs: Vec::new(),
+                decls: Vec::new(),
+            }
+        }
+        fn intern_str(&mut self, s: &'a str) -> (u32, u32) {
+            let b = s.as_bytes();
+            if let Some(&p) = self.str_intern.get(b) {
+                return p;
+            }
+            let off = self.str_bytes.len() as u32;
+            let len = b.len() as u32;
+            self.str_bytes.extend_from_slice(b);
+            self.str_intern.insert(b, (off, len));
+            (off, len)
+        }
+        fn map_name(&mut self, root: u32) -> u32 {
+            let hit = self.name_map.get(root);
+            if hit != u32::MAX {
+                return hit;
+            }
+            let mut chain = Vec::new();
+            let mut cur = root;
+            while self.name_map.get(cur) == u32::MAX {
+                chain.push(cur);
+                cur = match self.src.name(cur).unwrap() {
+                    NameRef::Anon => 0,
+                    NameRef::Str { parent, .. } | NameRef::Num { parent, .. } => parent,
+                };
+            }
+            for idx in chain.into_iter().rev() {
+                let id = self.names.len() as u32;
+                match self.src.name(idx).unwrap() {
+                    NameRef::Anon => self.names.push((0, 0, 0, 0)),
+                    NameRef::Str { parent, seg } => {
+                        let p = self.name_map.get(parent);
+                        let (off, len) = self.intern_str(seg);
+                        self.names.push((1, p, off as u64, len));
+                    }
+                    NameRef::Num { parent, num } => {
+                        let p = self.name_map.get(parent);
+                        self.names.push((2, p, num, 0));
+                    }
+                }
+                self.name_map.set(idx, id);
+            }
+            self.name_map.get(root)
+        }
+        fn map_level(&mut self, root: u32) -> u32 {
+            let hit = self.level_map.get(root);
+            if hit != u32::MAX {
+                return hit;
+            }
+            let mut stack = vec![(root, false)];
+            while let Some((idx, expanded)) = stack.pop() {
+                if self.level_map.get(idx) != u32::MAX {
+                    continue;
+                }
+                if !expanded {
+                    stack.push((idx, true));
+                    match self.src.level(idx).unwrap() {
+                        LevelRef::Zero | LevelRef::Param(_) => {}
+                        LevelRef::Succ(a) => {
+                            if self.level_map.get(a) == u32::MAX {
+                                stack.push((a, false));
+                            }
+                        }
+                        LevelRef::Max(a, b) | LevelRef::IMax(a, b) => {
+                            if self.level_map.get(b) == u32::MAX {
+                                stack.push((b, false));
+                            }
+                            if self.level_map.get(a) == u32::MAX {
+                                stack.push((a, false));
+                            }
+                        }
+                    }
+                } else {
+                    let id = self.levels.len() as u32;
+                    match self.src.level(idx).unwrap() {
+                        LevelRef::Zero => self.levels.push((0, 0, 0)),
+                        LevelRef::Succ(a) => self.levels.push((1, self.level_map.get(a), 0)),
+                        LevelRef::Max(a, b) => {
+                            self.levels.push((2, self.level_map.get(a), self.level_map.get(b)));
+                        }
+                        LevelRef::IMax(a, b) => {
+                            self.levels.push((3, self.level_map.get(a), self.level_map.get(b)));
+                        }
+                        LevelRef::Param(n) => {
+                            let mn = self.map_name(n);
+                            self.levels.push((4, mn, 0));
+                        }
+                    }
+                    self.level_map.set(idx, id);
+                }
+            }
+            self.level_map.get(root)
+        }
+        fn map_expr(&mut self, root: u32) -> u32 {
+            let hit = self.expr_map.get(root);
+            if hit != u32::MAX {
+                return hit;
+            }
+            let mut stack = vec![(root, false)];
+            while let Some((idx, expanded)) = stack.pop() {
+                if self.expr_map.get(idx) != u32::MAX {
+                    continue;
+                }
+                if !expanded {
+                    stack.push((idx, true));
+                    match self.src.expr(idx).unwrap() {
+                        ExprRef::BVar(_)
+                        | ExprRef::Sort(_)
+                        | ExprRef::Const { .. }
+                        | ExprRef::LitNat(_)
+                        | ExprRef::LitStr(_) => {}
+                        ExprRef::App { fn_expr, arg_expr } => {
+                            if self.expr_map.get(arg_expr) == u32::MAX {
+                                stack.push((arg_expr, false));
+                            }
+                            if self.expr_map.get(fn_expr) == u32::MAX {
+                                stack.push((fn_expr, false));
+                            }
+                        }
+                        ExprRef::Lam { ty, body, .. } | ExprRef::Forall { ty, body, .. } => {
+                            if self.expr_map.get(body) == u32::MAX {
+                                stack.push((body, false));
+                            }
+                            if self.expr_map.get(ty) == u32::MAX {
+                                stack.push((ty, false));
+                            }
+                        }
+                        ExprRef::Let { ty, val, body, .. } => {
+                            if self.expr_map.get(body) == u32::MAX {
+                                stack.push((body, false));
+                            }
+                            if self.expr_map.get(val) == u32::MAX {
+                                stack.push((val, false));
+                            }
+                            if self.expr_map.get(ty) == u32::MAX {
+                                stack.push((ty, false));
+                            }
+                        }
+                        ExprRef::Proj { struct_expr, .. } => {
+                            if self.expr_map.get(struct_expr) == u32::MAX {
+                                stack.push((struct_expr, false));
+                            }
+                        }
+                    }
+                } else {
+                    let id = self.exprs.len() as u32;
+                    match self.src.expr(idx).unwrap() {
+                        ExprRef::BVar(b) => self.exprs.push((0, b, 0, 0, 0, 0)),
+                        ExprRef::Sort(l) => {
+                            let ml = self.map_level(l);
+                            self.exprs.push((1, ml, 0, 0, 0, 0));
+                        }
+                        ExprRef::Const {
+                            name,
+                            levels_start,
+                            levels_len,
+                        } => {
+                            let mn = self.map_name(name);
+                            let ls_start = self.level_lists.len() as u32;
+                            for j in 0..levels_len {
+                                let l = self.src.level_list_at(levels_start + j).unwrap();
+                                let ml = self.map_level(l);
+                                self.level_lists.push(ml);
+                            }
+                            self.exprs.push((2, mn, ls_start, levels_len, 0, 0));
+                        }
+                        ExprRef::App { fn_expr, arg_expr } => {
+                            self.exprs.push((
+                                3,
+                                self.expr_map.get(fn_expr),
+                                self.expr_map.get(arg_expr),
+                                0,
+                                0,
+                                0,
+                            ));
+                        }
+                        ExprRef::Lam { bi, name, ty, body } => {
+                            let mn = self.map_name(name);
+                            self.exprs.push((
+                                4,
+                                bi as u32,
+                                mn,
+                                self.expr_map.get(ty),
+                                self.expr_map.get(body),
+                                0,
+                            ));
+                        }
+                        ExprRef::Forall { bi, name, ty, body } => {
+                            let mn = self.map_name(name);
+                            self.exprs.push((
+                                5,
+                                bi as u32,
+                                mn,
+                                self.expr_map.get(ty),
+                                self.expr_map.get(body),
+                                0,
+                            ));
+                        }
+                        ExprRef::Let {
+                            non_dep,
+                            name,
+                            ty,
+                            val,
+                            body,
+                        } => {
+                            let mn = self.map_name(name);
+                            self.exprs.push((
+                                6,
+                                u32::from(non_dep),
+                                mn,
+                                self.expr_map.get(ty),
+                                self.expr_map.get(val),
+                                self.expr_map.get(body),
+                            ));
+                        }
+                        ExprRef::Proj {
+                            type_name,
+                            field_idx,
+                            struct_expr,
+                        } => {
+                            let mn = self.map_name(type_name);
+                            self.exprs.push((
+                                7,
+                                mn,
+                                field_idx,
+                                self.expr_map.get(struct_expr),
+                                0,
+                                0,
+                            ));
+                        }
+                        ExprRef::LitNat(s) => {
+                            let (off, len) = self.intern_str(s);
+                            self.exprs.push((8, off, len, 0, 0, 0));
+                        }
+                        ExprRef::LitStr(s) => {
+                            let (off, len) = self.intern_str(s);
+                            self.exprs.push((9, off, len, 0, 0, 0));
+                        }
+                    }
+                    self.expr_map.set(idx, id);
+                }
+            }
+            self.expr_map.get(root)
+        }
+        fn map_name_list(&mut self, start: u32, len: u32) -> (u32, u32) {
+            let out_start = self.name_lists.len() as u32;
+            for j in 0..len {
+                let n = self.src.name_list_at(start + j).unwrap();
+                let mn = self.map_name(n);
+                self.name_lists.push(mn);
+            }
+            (out_start, len)
+        }
+    }
+
+    let sparse = cone_decls * 4 < (src.n_decls() as usize);
+    let mut b = RawSliceBuilder::new(src, sparse);
+    for i in 0..src.n_decls() as usize {
+        if !in_cone[i] {
+            continue;
+        }
+        let d = src.decl(i as u32).unwrap();
+        let downgrade = is_hit[i]
+            && matches!(
+                d,
+                DeclRef::Thm { .. } | DeclRef::Opaque { is_unsafe: false, .. }
+            );
+        match d {
+            DeclRef::Axiom {
+                is_unsafe,
+                name,
+                lparams_start,
+                lparams_len,
+                ty,
+            } => {
+                let mn = b.map_name(name);
+                let (lps, lpl) = b.map_name_list(lparams_start, lparams_len);
+                let mty = b.map_expr(ty);
+                b.decls.push((0, u32::from(is_unsafe), mn, lps, lpl, mty, 0, 0));
+            }
+            DeclRef::Thm {
+                name,
+                lparams_start,
+                lparams_len,
+                ty,
+                val,
+            } => {
+                let mn = b.map_name(name);
+                let (lps, lpl) = b.map_name_list(lparams_start, lparams_len);
+                let mty = b.map_expr(ty);
+                if downgrade {
+                    b.decls.push((0, 0, mn, lps, lpl, mty, 0, 0));
+                } else {
+                    let mval = b.map_expr(val);
+                    b.decls.push((2, 0, mn, lps, lpl, mty, mval, 0));
+                }
+            }
+            DeclRef::Opaque {
+                is_unsafe,
+                name,
+                lparams_start,
+                lparams_len,
+                ty,
+                val,
+            } => {
+                let mn = b.map_name(name);
+                let (lps, lpl) = b.map_name_list(lparams_start, lparams_len);
+                let mty = b.map_expr(ty);
+                if downgrade {
+                    b.decls.push((0, 0, mn, lps, lpl, mty, 0, 0));
+                } else {
+                    let mval = b.map_expr(val);
+                    b.decls.push((3, u32::from(is_unsafe), mn, lps, lpl, mty, mval, 0));
+                }
+            }
+            DeclRef::Def {
+                safety,
+                hints,
+                name,
+                lparams_start,
+                lparams_len,
+                ty,
+                val,
+            } => {
+                let mn = b.map_name(name);
+                let (lps, lpl) = b.map_name_list(lparams_start, lparams_len);
+                let mty = b.map_expr(ty);
+                let mval = b.map_expr(val);
+                let (hk, hh) = (hints.kind_u32(), hints.height_u32());
+                b.decls
+                    .push((1, (safety as u32) | (hk << 8), mn, lps, lpl, mty, mval, hh));
+            }
+            DeclRef::Quot => b.decls.push((4, 0, 0, 0, 0, 0, 0, 0)),
+            DeclRef::Induct {
+                is_unsafe,
+                lparams_start,
+                lparams_len,
+                num_params,
+                ind_type_start,
+                ind_type_len,
+            } => {
+                let (lps, lpl) = b.map_name_list(lparams_start, lparams_len);
+                let mut new_types = Vec::with_capacity(ind_type_len as usize);
+                for t in 0..ind_type_len {
+                    let it = src.ind_type(ind_type_start + t).unwrap();
+                    let tname = b.map_name(it.name);
+                    let tty = b.map_expr(it.ty);
+                    let c_start = b.ind_ctors.len() as u32;
+                    for c in 0..it.ctor_len {
+                        let ctor = src.ind_ctor(it.ctor_start + c).unwrap();
+                        let cname = b.map_name(ctor.name);
+                        let cty = b.map_expr(ctor.ty);
+                        b.ind_ctors.push((cname, cty));
+                    }
+                    new_types.push((tname, tty, c_start, it.ctor_len));
+                }
+                let t_start = b.ind_types.len() as u32;
+                b.ind_types.extend(new_types);
+                b.decls.push((
+                    5,
+                    u32::from(is_unsafe),
+                    lps,
+                    lpl,
+                    num_params,
+                    t_start,
+                    ind_type_len,
+                    0,
+                ));
+            }
+            DeclRef::MutualDef {
+                mut_def_start,
+                mut_def_len,
+            } => {
+                let m_start = b.mut_defs.len() as u32;
+                for m in 0..mut_def_len {
+                    let md = src.mut_def(mut_def_start + m).unwrap();
+                    let mn = b.map_name(md.name);
+                    let (lps, lpl) = b.map_name_list(md.lparams_start, md.lparams_len);
+                    let mty = b.map_expr(md.ty);
+                    let mval = b.map_expr(md.val);
+                    let (hk, hh) = (md.hints.kind_u32(), md.hints.height_u32());
+                    b.mut_defs
+                        .push((mn, lps, lpl, mty, mval, hk, hh, md.safety as u8));
+                }
+                b.decls.push((6, m_start, mut_def_len, 0, 0, 0, 0, 0));
+            }
+        }
+    }
+
+    let hdr = IrHeader {
+        version: IR_VERSION,
+        flags: 0,
+        n_strings_bytes: b.str_bytes.len() as u32,
+        n_names: b.names.len() as u32,
+        n_levels: b.levels.len() as u32,
+        n_level_lists: b.level_lists.len() as u32,
+        n_name_lists: b.name_lists.len() as u32,
+        n_exprs: b.exprs.len() as u32,
+        n_ind_ctors: b.ind_ctors.len() as u32,
+        n_ind_types: b.ind_types.len() as u32,
+        n_mut_defs: b.mut_defs.len() as u32,
+        n_decls: b.decls.len() as u32,
+    };
+    let total = hdr.total_bytes().expect("slice fits in memory");
+    let mut out = vec![0u8; total];
+    let mut w = BufWriter::new(&mut out);
+    w.write_header(&hdr).unwrap();
+    w.write_bytes(&b.str_bytes).unwrap();
+    for (tag, parent, off_or_num, len) in b.names {
+        match tag {
+            0 => w.write_name_anon().unwrap(),
+            1 => w.write_name_str(parent, off_or_num as u32, len).unwrap(),
+            _ => w.write_name_num(parent, off_or_num).unwrap(),
+        }
+    }
+    for (tag, a, c) in b.levels {
+        match tag {
+            0 => w.write_level_zero().unwrap(),
+            1 => w.write_level_succ(a).unwrap(),
+            2 => w.write_level_max(a, c).unwrap(),
+            3 => w.write_level_imax(a, c).unwrap(),
+            _ => w.write_level_param(a).unwrap(),
+        }
+    }
+    w.write_u32s(&b.level_lists).unwrap();
+    w.write_u32s(&b.name_lists).unwrap();
+    for (tag, a0, a1, a2, a3, a4) in b.exprs {
+        match tag {
+            0 => w.write_expr_bvar(a0).unwrap(),
+            1 => w.write_expr_sort(a0).unwrap(),
+            2 => w.write_expr_const(a0, a1, a2).unwrap(),
+            3 => w.write_expr_app(a0, a1).unwrap(),
+            4 => w
+                .write_expr_lam(
+                    lamb_kernel_core::ir::BinderInfo::from_u32(a0).unwrap(),
+                    a1,
+                    a2,
+                    a3,
+                )
+                .unwrap(),
+            5 => w
+                .write_expr_forall(
+                    lamb_kernel_core::ir::BinderInfo::from_u32(a0).unwrap(),
+                    a1,
+                    a2,
+                    a3,
+                )
+                .unwrap(),
+            6 => w.write_expr_let(a0 != 0, a1, a2, a3, a4).unwrap(),
+            7 => w.write_expr_proj(a0, a1, a2).unwrap(),
+            8 => w.write_expr_lit_nat(a0, a1).unwrap(),
+            _ => w.write_expr_lit_str(a0, a1).unwrap(),
+        }
+    }
+    for (name, ty) in b.ind_ctors {
+        w.write_ind_ctor(name, ty).unwrap();
+    }
+    for (name, ty, cs, cl) in b.ind_types {
+        w.write_ind_type(name, ty, cs, cl).unwrap();
+    }
+    for (name, lps, lpl, ty, val, hk, hh, safety) in b.mut_defs {
+        let hints = lamb_kernel_core::ir::RedHints::from_parts(hk, hh).unwrap();
+        let sf = match safety {
+            0 => DeclSafety::Safe,
+            1 => DeclSafety::Partial,
+            _ => DeclSafety::Unsafe,
+        };
+        w.write_mut_def(name, lps, lpl, ty, val, hints, sf).unwrap();
+    }
+    for (tag, a0, a1, a2, a3, a4, a5, a6) in b.decls {
+        match tag {
+            0 => w.write_decl_axiom(a0 != 0, a1, a2, a3, a4).unwrap(),
+            1 => {
+                let sf = match a0 & 0xff {
+                    0 => DeclSafety::Safe,
+                    1 => DeclSafety::Partial,
+                    _ => DeclSafety::Unsafe,
+                };
+                let hints = lamb_kernel_core::ir::RedHints::from_parts(a0 >> 8, a6).unwrap();
+                w.write_decl_def(sf, hints, a1, a2, a3, a4, a5).unwrap();
+            }
+            2 => w.write_decl_thm(a1, a2, a3, a4, a5).unwrap(),
+            3 => w.write_decl_opaque(a0 != 0, a1, a2, a3, a4, a5).unwrap(),
+            4 => w.write_decl_quot().unwrap(),
+            5 => w.write_decl_induct(a0 != 0, a1, a2, a3, a4, a5).unwrap(),
+            _ => w.write_decl_mutual_def(a0, a1).unwrap(),
+        }
+    }
+    out
+}

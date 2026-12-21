@@ -487,3 +487,342 @@ fn shared_typed_real_modules() {
     }
     eprintln!("{} typed modules matched on both transports", paths.len());
 }
+
+fn synth_olean_header(base: u64, root: u64, len: usize) -> Vec<u8> {
+    let mut b = vec![0u8; len.max(96)];
+    b[0..5].copy_from_slice(b"olean");
+    b[5] = 2; // OLEAN_FORMAT_VERSION
+    b[6] = 1; // OLEAN_FLAGS_64LE_GMP
+    b[7..13].copy_from_slice(b"4.34.0");
+    b[40..44].copy_from_slice(b"abcd");
+    b[80..88].copy_from_slice(&base.to_le_bytes());
+    b[88..96].copy_from_slice(&root.to_le_bytes());
+    b
+}
+
+fn put_ctor(buf: &mut [u8], off: usize, tag: u8, objs: &[u64], scalars: &[u8]) {
+    let cs_sz = 8 + objs.len() * 8 + scalars.len();
+    buf[off..off + 4].copy_from_slice(&(-1i32).to_le_bytes());
+    buf[off + 4..off + 6].copy_from_slice(&(cs_sz as u16).to_le_bytes());
+    buf[off + 6] = objs.len() as u8;
+    buf[off + 7] = tag;
+    for (i, &o) in objs.iter().enumerate() {
+        let p = off + 8 + i * 8;
+        buf[p..p + 8].copy_from_slice(&o.to_le_bytes());
+    }
+    let sc = off + 8 + objs.len() * 8;
+    buf[sc..sc + scalars.len()].copy_from_slice(scalars);
+}
+
+fn put_string(buf: &mut [u8], off: usize, s: &[u8], nul_terminate: bool) {
+    let m_size = s.len() + usize::from(nul_terminate);
+    buf[off..off + 4].copy_from_slice(&(-1i32).to_le_bytes());
+    buf[off + 4..off + 6].copy_from_slice(&0u16.to_le_bytes());
+    buf[off + 6] = 0;
+    buf[off + 7] = 249; // LEAN_STRING_TAG
+    buf[off + 8..off + 16].copy_from_slice(&(m_size as u64).to_le_bytes());
+    buf[off + 16..off + 24].copy_from_slice(&(m_size as u64).to_le_bytes());
+    buf[off + 24..off + 32].copy_from_slice(&0u64.to_le_bytes());
+    buf[off + 32..off + 32 + s.len()].copy_from_slice(s);
+    if nul_terminate {
+        buf[off + 32 + s.len()] = 0;
+    }
+}
+
+fn put_array(buf: &mut [u8], off: usize, elems: &[u64]) {
+    buf[off..off + 4].copy_from_slice(&(-1i32).to_le_bytes());
+    buf[off + 4..off + 6].copy_from_slice(&0u16.to_le_bytes());
+    buf[off + 6] = 0;
+    buf[off + 7] = 246; // LEAN_ARRAY_TAG
+    buf[off + 8..off + 16].copy_from_slice(&(elems.len() as u64).to_le_bytes());
+    buf[off + 16..off + 24].copy_from_slice(&(elems.len() as u64).to_le_bytes());
+    for (i, &e) in elems.iter().enumerate() {
+        let p = off + 24 + i * 8;
+        buf[p..p + 8].copy_from_slice(&e.to_le_bytes());
+    }
+}
+
+#[test]
+fn fast_region_matches_adapter_on_bounds_cycles_and_split() {
+    use lamb_olean_adapter::region::{CompactedRegion, RegionChain};
+    let base = 0x1000_0000u64;
+    let mut raw = synth_olean_header(base, base + 96, 512);
+    // off 96: Name.str(Anon, "Init") -> ptr base+96
+    // off 120: String "Init\0" (37 bytes -> pad to 8)
+    // off 168: Name.str(base+96, "Classical") -> ptr base+168
+    // off 192: String "Classical\0"
+    // off 240: Cyclic Name.str(base+240, "Init")
+    // off 264: List.cons(1, base+264) cyclic list
+    // off 288: Array [base+96, base+168]
+    // off 328: Corrupt ctor (cs_sz=8, num_objs=2)
+    // off 344: Corrupt string missing NUL
+    // off 384: Corrupt string invalid UTF-8
+    // off 424: Corrupt string m_size=0
+    put_ctor(&mut raw, 96, 1, &[1, base + 120], &[]);
+    put_string(&mut raw, 120, b"Init", true);
+    put_ctor(&mut raw, 168, 1, &[base + 96, base + 192], &[]);
+    put_string(&mut raw, 192, b"Classical", true);
+    put_ctor(&mut raw, 240, 1, &[base + 240, base + 120], &[]);
+    put_ctor(&mut raw, 264, 1, &[1, base + 264], &[]);
+    put_array(&mut raw, 288, &[base + 96, base + 168]);
+    raw[328..332].copy_from_slice(&(-1i32).to_le_bytes());
+    raw[332..334].copy_from_slice(&8u16.to_le_bytes());
+    raw[334] = 2;
+    raw[335] = 0;
+    put_string(&mut raw, 344, b"abc", false);
+    put_string(&mut raw, 384, &[0xff, 0xfe], true);
+    raw[424 + 7] = 249;
+
+    let fast = fast_region::FastRegionChain::new(CompactedRegion::from_bytes(raw.clone()).unwrap());
+    let slow = RegionChain::new(CompactedRegion::from_bytes(raw).unwrap());
+
+    // Valid reads match identically.
+    assert_eq!(fast.read_string(base + 120).unwrap(), slow.read_string(base + 120).unwrap());
+    assert_eq!(fast.read_string(base + 192).unwrap(), "Classical");
+    let fa = fast.read_array(base + 288).unwrap();
+    let sa = slow.read_array(base + 288).unwrap();
+    assert_eq!((fa.len(), fa.get(0).unwrap(), fa.get(1).unwrap()), (sa.len(), sa.get(0).unwrap(), sa.get(1).unwrap()));
+    assert!(fa.get(2).is_err());
+
+    // Fast decode_name 1-hop fast-path + multi-hop + cycle rejection.
+    let mut pool = index::NamePool::new();
+    let mut memo = index::PtrMap::new();
+    let id1 = loader::decode_name(&fast, base + 168, &mut pool, &mut memo).unwrap();
+    let id2 = loader::decode_name(&fast, base + 96, &mut pool, &mut memo).unwrap();
+    assert_eq!(pool.format_name(id1), "Init.Classical");
+    assert_eq!(pool.format_name(id2), "Init");
+    // 1-hop fast-path hit on a fresh Name.str pointing to memoized parent `base+168`.
+    let mut raw2 = synth_olean_header(base, base + 96, 512);
+    put_ctor(&mut raw2, 96, 1, &[1, base + 120], &[]);
+    put_string(&mut raw2, 120, b"A", true);
+    put_ctor(&mut raw2, 168, 1, &[base + 96, base + 192], &[]);
+    put_string(&mut raw2, 192, b"B", true);
+    let fast2 = fast_region::FastRegionChain::new(CompactedRegion::from_bytes(raw2).unwrap());
+    let mut p2 = index::NamePool::new();
+    let mut m2 = index::PtrMap::new();
+    let ida = loader::decode_name(&fast2, base + 96, &mut p2, &mut m2).unwrap();
+    let idb = loader::decode_name(&fast2, base + 168, &mut p2, &mut m2).unwrap();
+    assert_eq!(p2.format_name(ida), "A");
+    assert_eq!(p2.format_name(idb), "A.B");
+
+    // Errors: misaligned, null, OOB, overflow, wrong tag, corrupt cs_sz, bad string, cyclic Name/List.
+    for bad_ptr in [0u64, base + 97, base + 40, base + 512, u64::MAX - 7] {
+        assert!(fast.read_ctor(bad_ptr).is_err() && slow.read_ctor(bad_ptr).is_err());
+        assert!(fast.read_string(bad_ptr).is_err() && slow.read_string(bad_ptr).is_err());
+        assert!(fast.read_array(bad_ptr).is_err() && slow.read_array(bad_ptr).is_err());
+    }
+    assert!(fast.read_ctor(base + 328).is_err() && slow.read_ctor(base + 328).is_err());
+    assert!(fast.read_ctor(base + 120).is_err());
+    assert!(fast.read_string(base + 344).is_err() && slow.read_string(base + 344).is_err());
+    assert!(fast.read_string(base + 384).is_err() && slow.read_string(base + 384).is_err());
+    assert!(fast.read_string(base + 424).is_err() && slow.read_string(base + 424).is_err());
+    assert!(fast.read_list_ptrs(base + 264).is_err() && slow.read_list_ptrs(base + 264).is_err());
+    assert!(loader::decode_name(&fast, base + 240, &mut pool, &mut memo).is_err());
+    // Truncated object at end of region (only 4 bytes left).
+    assert!(fast.read_ctor(base + 508).is_err());
+
+    // Multi-region dependent chain: pointer from region 1 back into region 0 works; overlap rejected.
+    let base2 = 0x2000_0000u64;
+    let mut dep = synth_olean_header(base2, base + 96, 160);
+    put_string(&mut dep, 96, b"Dep", true);
+    let mut r0b = synth_olean_header(base, base + 96, 160);
+    put_string(&mut r0b, 96, b"Root", true);
+    let mut split = fast_region::FastRegionChain::new(CompactedRegion::from_bytes(r0b).unwrap());
+    split.push_dependent(CompactedRegion::from_bytes_dependent(dep).unwrap()).unwrap();
+    assert_eq!(split.read_string(base + 96).unwrap(), "Root");
+    assert_eq!(split.read_string(base2 + 96).unwrap(), "Dep");
+    let overlap = synth_olean_header(base + 80, base + 96, 160);
+    assert!(split.push_dependent(CompactedRegion::from_bytes_dependent(overlap).unwrap()).is_err());
+    let _ = &mut split;
+}
+
+fn synth_module_olean(base: u64, import_name: Option<&[u8]>) -> Vec<u8> {
+    // ModuleData(isModule=false, imports, constNames=[], constants=[], extraConstNames=[], entries=[])
+    let mut b = synth_olean_header(base, base + 96, 512);
+    if let Some(imp) = import_name {
+        // off 96: ModuleData root
+        // off 144: imports Array [base+176]
+        // off 176: Import ctor (tag=0, num_objs=1, 3 scalar bytes)
+        // off 192: Name.str (Anon=1, base+216)
+        // off 216: String imp\0
+        // off 288: empty Array
+        put_ctor(&mut b, 96, 0, &[base + 144, base + 288, base + 288, base + 288, base + 288], &[0]);
+        put_array(&mut b, 144, &[base + 176]);
+        put_ctor(&mut b, 176, 0, &[base + 192], &[0, 0, 0]);
+        put_ctor(&mut b, 192, 1, &[1, base + 216], &[]);
+        put_string(&mut b, 216, imp, true);
+        put_array(&mut b, 288, &[]);
+    } else {
+        put_ctor(&mut b, 96, 0, &[base + 144, base + 144, base + 144, base + 144, base + 144], &[0]);
+        put_array(&mut b, 144, &[]);
+    }
+    b
+}
+
+#[test]
+fn par_loader_rejects_import_cycle_and_corrupt_bounds() {
+    let dir = format!(
+        "/dev/shm/lamb-par-olean-unit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = std::path::Path::new(&dir);
+    std::fs::write(p.join("A.olean"), synth_module_olean(0x1000_0000, Some(b"B"))).unwrap();
+    std::fs::write(p.join("B.olean"), synth_module_olean(0x1000_0000, Some(b"A"))).unwrap();
+    let err = par_loader::export_module_parallel("A", &[p], ExportMode::Slice, 4)
+        .err()
+        .expect("import cycle must be rejected");
+    assert!(err.to_string().contains("cyclic module import"), "unexpected err: {err}");
+
+    // Out-of-bounds import pointer in C.olean
+    let mut bad = synth_module_olean(0x1000_0000, Some(b"A"));
+    put_array(&mut bad, 144, &[0x1000_0000 + 2048]);
+    std::fs::write(p.join("C.olean"), bad).unwrap();
+    assert!(par_loader::export_module_parallel("C", &[p], ExportMode::Slice, 4).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn par_loader_init_classical_exact_sha256() {
+    let sysroot = format!(
+        "{}/.elan/toolchains/leanprover--lean4---v4.34.0/lib/lean",
+        std::env::var("HOME").unwrap()
+    );
+    let sp = std::path::Path::new(&sysroot);
+    if !sp.join("Init/Classical.olean").is_file() {
+        return;
+    }
+    let rep = check_module_parallel(
+        "Init.Classical",
+        &[sp],
+        ExportMode::Slice,
+        DEFAULT_ARENA_WORDS,
+        CheckConfig::default(),
+        8,
+    )
+    .unwrap();
+    assert!(rep.outcome.accepted, "{:?}", rep.outcome);
+    assert_eq!(
+        rep.ir_sha256,
+        "f8076374c8ca70dd9f0114d18680b46b7b81d0ce30e8fd24d206f6e8c6149fbb"
+    );
+    assert_eq!(rep.decls_exported, 151);
+    assert_eq!(rep.modules_loaded, 53);
+}
+
+#[test]
+#[ignore = "requires LAMB_MODS and LAMB_LIB_DIRS"]
+fn check_mathlib_modules() {
+    let dirs: Vec<String> = std::env::var("LAMB_LIB_DIRS")
+        .unwrap()
+        .split(':')
+        .map(|s| s.to_owned())
+        .collect();
+    let paths: Vec<&std::path::Path> = dirs.iter().map(|s| std::path::Path::new(s.as_str())).collect();
+    for m in std::env::var("LAMB_MODS").unwrap().split(',') {
+        let t0 = std::time::Instant::now();
+        let res = check_module_parallel(
+            m,
+            &paths,
+            ExportMode::Slice,
+            16 << 20,
+            CheckConfig::default(),
+            4,
+        );
+        match res {
+            Ok(rep) => {
+                eprintln!(
+                    "MOD {m} {:?} accepted={} decls={} err={:?} fail_decl={:?}",
+                    t0.elapsed(),
+                    rep.outcome.accepted,
+                    rep.outcome.decls_checked,
+                    rep.outcome.error_kind,
+                    rep.first_error_decl
+                );
+                assert!(rep.outcome.accepted, "{m}: {:?}", rep.outcome);
+            }
+            Err(e) => {
+                eprintln!("MOD {m} {:?} ERR={e}", t0.elapsed());
+                panic!("{m}: {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn par_loader_unsafe_def_parent_all_vs_corrupt_mutual() {
+    let build = |include_leader_in_all: bool| -> Vec<u8> {
+        let base = 0x1000_0000u64;
+        let mut b = synth_olean_header(base, base + 96, 2048);
+        let nil = 1u64;
+        // Empty array at 144.
+        put_array(&mut b, 144, &[]);
+        // ModuleData at 96: (imports=[], constNames=[ind, def], constants=[ci_ind, ci_def], extra=[], entries=[])
+        put_ctor(&mut b, 96, 0, &[base + 144, base + 176, base + 216, base + 144, base + 144], &[0]);
+        put_array(&mut b, 176, &[base + 256, base + 288]);
+        // Name "T" at 256 (24 bytes -> 280; string "T" at 320, 40 bytes -> 360)
+        put_ctor(&mut b, 256, 1, &[1, base + 320], &[]);
+        put_string(&mut b, 320, b"T", true);
+        // Name "T.rec" at 288 (24 bytes -> 312; string "rec" at 368, 40 bytes -> 408)
+        put_ctor(&mut b, 288, 1, &[base + 256, base + 368], &[]);
+        put_string(&mut b, 368, b"rec", true);
+        // Expr.sort Level.zero at 416 (Level.zero = scalar 1)
+        put_ctor(&mut b, 416, 3, &[1], &[]);
+        // ConstantInfo.inductInfo (tag=5) at 440 -> InductiveVal at 480
+        put_ctor(&mut b, 440, 5, &[base + 480], &[]);
+        // ConstantInfo.defnInfo (tag=1) at 456 -> DefinitionVal at 544
+        put_ctor(&mut b, 456, 1, &[base + 544], &[]);
+        put_array(&mut b, 216, &[base + 440, base + 456]);
+        // InductiveVal at 480: (cval=608, np=0(1), ni=0(1), all=[T](640), ctors=nil(1)), scalars=[isRec=0,isUnsafe=0,isRefl=0]
+        put_ctor(&mut b, 480, 0, &[base + 608, 1, 1, base + 640, nil], &[0, 0, 0]);
+        // List [T] at 640
+        put_ctor(&mut b, 640, 1, &[base + 256, nil], &[]);
+        // ConstantVal for T at 608: (name=256, lparams=nil, ty=416)
+        put_ctor(&mut b, 608, 0, &[base + 256, nil, base + 416], &[]);
+        // ConstantVal for T.rec at 672: (name=288, lparams=nil, ty=416)
+        put_ctor(&mut b, 672, 0, &[base + 288, nil, base + 416], &[]);
+        // `all` list for T.rec: either [T] (Lean 4 standalone helper bug) or [T.rec, T] (corrupt mutual).
+        let def_all = if include_leader_in_all {
+            put_ctor(&mut b, 704, 1, &[base + 288, base + 640], &[]);
+            base + 704
+        } else {
+            base + 640
+        };
+        // DefinitionVal at 544: (cval=672, val=416, hints=Opaque(1), all=def_all), scalars=[safety=Unsafe(0)]
+        put_ctor(&mut b, 544, 0, &[base + 672, base + 416, 1, def_all], &[0]);
+        b
+    };
+
+    let dir = format!(
+        "/dev/shm/lamb-par-mutdef-unit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = std::path::Path::new(&dir);
+
+    std::fs::write(p.join("Ok.olean"), build(false)).unwrap();
+    let loaded = par_loader::export_module_parallel("Ok", &[p], ExportMode::Full, 2).unwrap();
+    let mut saw_unsafe_def = false;
+    for d in &loaded.decls {
+        if let DeclNode::MutualDef { items } = d {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].safety, lamb_kernel_core::ir::DeclSafety::Unsafe);
+            saw_unsafe_def = true;
+        }
+    }
+    assert!(saw_unsafe_def, "expected unsafe MutualDef item for T.rec");
+
+    std::fs::write(p.join("Bad.olean"), build(true)).unwrap();
+    let err = par_loader::export_module_parallel("Bad", &[p], ExportMode::Full, 2)
+        .err()
+        .expect("corrupt mutual block containing leader + inductInfo must be rejected");
+    assert!(err.to_string().contains("mutual def member is not defnInfo"), "unexpected err: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

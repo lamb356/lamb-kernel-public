@@ -41,6 +41,7 @@ pub(crate) struct Plan {
     pub expr_count: u32,
     pub nat: u32,
     pub string: u32,
+    pub string_of_list: u32,
     pub axioms: Vec<u32>,
     pub recursors: Vec<(u32, u32)>,
     pub auxiliary: Vec<(u32, u32)>,
@@ -67,7 +68,7 @@ impl Plan {
             entries: Vec::with_capacity((view.n_decls()+view.n_ind_types()+view.n_ind_ctors()+5) as usize),
             by_name: vec![0; view.n_names() as usize],
             scalar: vec![false; view.n_decls() as usize],
-            rows: Vec::new(), expr_count: 0, nat: 0, string: 0,
+            rows: Vec::new(), expr_count: 0, nat: 0, string: 0, string_of_list: 0,
             recursors: Vec::new(), auxiliary: Vec::new(), quot: [0; 4], axioms: Vec::new(),
         };
         // Slot zero is permanently unbound. Distinct raw indices must also
@@ -78,6 +79,7 @@ impl Plan {
         let mut quot_names = [SENTINEL; 4];
         let mut nat = SENTINEL;
         let mut string = SENTINEL;
+        let mut string_of_list = SENTINEL;
         let mut eq = SENTINEL;
         let (mut char_ty,mut list,mut bool_ty)=(SENTINEL,SENTINEL,SENTINEL);
         let mut implicit=Vec::new();
@@ -91,9 +93,10 @@ impl Plan {
                     }
                 }
                 if (parent==char_ty && seg=="ofNat") || (parent==list && matches!(seg,"nil"|"cons"))
-                    || (parent==string && seg=="mk") || (parent==bool_ty && matches!(seg,"true"|"false"))
+                    || (parent==string && matches!(seg,"mk"|"ofList")) || (parent==bool_ty && matches!(seg,"true"|"false"))
                     || (parent==nat && matches!(seg,"zero"|"succ")) {
                     implicit.push(i);
+                    if parent == string && seg == "ofList" { string_of_list = i; }
                 }
                 if parent == quot_names[0] {
                     match seg {
@@ -115,7 +118,6 @@ impl Plan {
                     is_unsafe
                 }
                 DeclRef::Def{name,ty,val,lparams_start,lparams_len,safety,hints} => {
-                    if hints==crate::ir::RedHints::Opaque {return Err(ErrorKind::Other);}
                     let other = safety != DeclSafety::Safe;
                     let flags = CONST_DEF | non_safe(other) | (hints.kind_u32() << HINT_SHIFT);
                     let slot = plan.bind(i,name,flags,(lparams_start,lparams_len),ty,val)?;
@@ -170,6 +172,7 @@ impl Plan {
         let slot = |name:u32| plan.by_name.get(name as usize).copied().unwrap_or_default();
         plan.nat = slot(nat);
         plan.string = slot(string);
+        plan.string_of_list = slot(string_of_list);
         if quotient {
             let id = slot(eq);
             if id == 0 {return Err(ErrorKind::InvalidQuot);}

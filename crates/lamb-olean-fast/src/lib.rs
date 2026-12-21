@@ -5,12 +5,14 @@
 //! the v1 record stream, without materializing or reading a .lkir byte vector.
 
 use lamb_kernel_core::{CheckConfig, CheckOutcome, ErrorKind, MAX_MEMO_POW2};
-use lamb_olean_adapter::{ir_codec, region, ExportMode, ExportResult, IrDoc, OleanError};
+use lamb_olean_adapter::{ir_codec, ExportMode, ExportResult, IrDoc, OleanError};
 use std::{borrow::Cow, collections::BTreeSet, path::Path, time::Instant};
 
 mod digest;
+mod fast_region;
 mod index;
 mod olean_cache;
+mod par_loader;
 pub use olean_cache::OleanCache;
 use lamb_kernel_fast::typed as ir;
 mod fast_res {
@@ -384,6 +386,337 @@ mod fast_res {
             }
         }
 
+        /// Exact bottom-up postorder parity with `canon::project`, reading raw names
+        /// directly from `index::NamePool` so unreachable imported names never allocate `String`s.
+        pub(crate) fn project_from_pool(
+            &mut self,
+            pool: &index::NamePool,
+            levels: &[LevelNode],
+            exprs: &[ExprNode],
+            decls: &[DeclNode],
+        ) -> IrDoc {
+            self.name_map.clear();
+            self.name_map.resize(pool.len(), u32::MAX);
+            if !self.name_map.is_empty() {
+                self.name_map[0] = 0;
+            }
+            self.level_map.clear();
+            self.level_map.resize(levels.len(), u32::MAX);
+            if !self.level_map.is_empty() {
+                self.level_map[0] = 0;
+            }
+            self.expr_map.clear();
+            self.expr_map.resize(exprs.len(), u32::MAX);
+
+            self.name_tbl.reset((decls.len().saturating_mul(8)).clamp(128, pool.len().saturating_mul(2).max(128)));
+            self.level_tbl.reset((decls.len().saturating_mul(2)).clamp(32, levels.len().saturating_mul(2).max(32)));
+            self.expr_tbl.reset((decls.len().saturating_mul(16)).clamp(256, exprs.len().saturating_mul(2).max(256)));
+
+            let mut new_names = Vec::with_capacity((decls.len() * 4).min(pool.len()).max(8));
+            let _ = self.name_tbl.intern(&mut new_names, NameNode::Anon, 0, hash_name);
+            let mut new_levels = Vec::with_capacity(levels.len().max(8));
+            let _ = self.level_tbl.intern(&mut new_levels, LevelNode::Zero, 0, hash_level);
+            let mut new_exprs = Vec::with_capacity(exprs.len().max(8));
+
+            let visit_name = |root: u32,
+                              name_map: &mut [u32],
+                              name_tbl: &mut InternTable,
+                              new_names: &mut Vec<NameNode>,
+                              chain: &mut Vec<u32>|
+             -> u32 {
+                let existing = name_map[root as usize];
+                if existing != u32::MAX {
+                    return existing;
+                }
+                chain.clear();
+                let mut cur = root;
+                while name_map[cur as usize] == u32::MAX {
+                    chain.push(cur);
+                    cur = match pool.entry(cur) {
+                        index::PoolName::Anon => 0,
+                        index::PoolName::Str { p, .. } | index::PoolName::Num { p, .. } => p,
+                    };
+                }
+                for &idx in chain.iter().rev() {
+                    let node = match pool.entry(idx) {
+                        index::PoolName::Anon => NameNode::Anon,
+                        index::PoolName::Str { p, off, len } => NameNode::Str {
+                            p: name_map[p as usize],
+                            s: pool.str_at(off, len).to_owned(),
+                        },
+                        index::PoolName::Num { p, n } => NameNode::Num {
+                            p: name_map[p as usize],
+                            n,
+                        },
+                    };
+                    let h = hash_name(&node);
+                    let id = name_tbl.intern(new_names, node, h, hash_name);
+                    name_map[idx as usize] = id;
+                }
+                name_map[root as usize]
+            };
+
+            let visit_level = |root: u32,
+                               name_map: &mut [u32],
+                               name_tbl: &mut InternTable,
+                               new_names: &mut Vec<NameNode>,
+                               chain: &mut Vec<u32>,
+                               level_map: &mut [u32],
+                               level_tbl: &mut InternTable,
+                               new_levels: &mut Vec<LevelNode>,
+                               stack: &mut Vec<(u32, bool)>|
+             -> u32 {
+                let existing = level_map[root as usize];
+                if existing != u32::MAX {
+                    return existing;
+                }
+                stack.clear();
+                stack.push((root, false));
+                while let Some((idx, expanded)) = stack.pop() {
+                    if level_map[idx as usize] != u32::MAX {
+                        continue;
+                    }
+                    if !expanded {
+                        stack.push((idx, true));
+                        match levels[idx as usize] {
+                            LevelNode::Zero | LevelNode::Param(_) => {}
+                            LevelNode::Succ(a) => {
+                                if level_map[a as usize] == u32::MAX {
+                                    stack.push((a, false));
+                                }
+                            }
+                            LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                                if level_map[b as usize] == u32::MAX {
+                                    stack.push((b, false));
+                                }
+                                if level_map[a as usize] == u32::MAX {
+                                    stack.push((a, false));
+                                }
+                            }
+                        }
+                    } else {
+                        let node = match levels[idx as usize] {
+                            LevelNode::Zero => LevelNode::Zero,
+                            LevelNode::Succ(a) => LevelNode::Succ(level_map[a as usize]),
+                            LevelNode::Max(a, b) => {
+                                LevelNode::Max(level_map[a as usize], level_map[b as usize])
+                            }
+                            LevelNode::IMax(a, b) => {
+                                LevelNode::IMax(level_map[a as usize], level_map[b as usize])
+                            }
+                            LevelNode::Param(name) => LevelNode::Param(visit_name(
+                                name, name_map, name_tbl, new_names, chain,
+                            )),
+                        };
+                        let h = hash_level(&node);
+                        let id = level_tbl.intern(new_levels, node, h, hash_level);
+                        level_map[idx as usize] = id;
+                    }
+                }
+                level_map[root as usize]
+            };
+
+            let mut expr_stack: Vec<(u32, bool)> = Vec::with_capacity(64);
+            let mut visit_expr = |root: u32,
+                                  name_map: &mut [u32],
+                                  name_tbl: &mut InternTable,
+                                  new_names: &mut Vec<NameNode>,
+                                  chain: &mut Vec<u32>,
+                                  level_map: &mut [u32],
+                                  level_tbl: &mut InternTable,
+                                  new_levels: &mut Vec<LevelNode>,
+                                  stack: &mut Vec<(u32, bool)>,
+                                  expr_map: &mut [u32],
+                                  expr_tbl: &mut InternTable,
+                                  new_exprs: &mut Vec<ExprNode>|
+             -> u32 {
+                let existing = expr_map[root as usize];
+                if existing != u32::MAX {
+                    return existing;
+                }
+                expr_stack.clear();
+                expr_stack.push((root, false));
+                while let Some((idx, expanded)) = expr_stack.pop() {
+                    if expr_map[idx as usize] != u32::MAX {
+                        continue;
+                    }
+                    if !expanded {
+                        expr_stack.push((idx, true));
+                        match &exprs[idx as usize] {
+                            ExprNode::BVar(_)
+                            | ExprNode::Sort(_)
+                            | ExprNode::Const { .. }
+                            | ExprNode::LitNat(_)
+                            | ExprNode::LitStr(_) => {}
+                            ExprNode::App { fn_idx, arg_idx } => {
+                                if expr_map[*arg_idx as usize] == u32::MAX {
+                                    expr_stack.push((*arg_idx, false));
+                                }
+                                if expr_map[*fn_idx as usize] == u32::MAX {
+                                    expr_stack.push((*fn_idx, false));
+                                }
+                            }
+                            ExprNode::Lam { ty, body, .. } | ExprNode::Forall { ty, body, .. } => {
+                                if expr_map[*body as usize] == u32::MAX {
+                                    expr_stack.push((*body, false));
+                                }
+                                if expr_map[*ty as usize] == u32::MAX {
+                                    expr_stack.push((*ty, false));
+                                }
+                            }
+                            ExprNode::Let { ty, val, body, .. } => {
+                                if expr_map[*body as usize] == u32::MAX {
+                                    expr_stack.push((*body, false));
+                                }
+                                if expr_map[*val as usize] == u32::MAX {
+                                    expr_stack.push((*val, false));
+                                }
+                                if expr_map[*ty as usize] == u32::MAX {
+                                    expr_stack.push((*ty, false));
+                                }
+                            }
+                            ExprNode::Proj { s, .. } => {
+                                if expr_map[*s as usize] == u32::MAX {
+                                    expr_stack.push((*s, false));
+                                }
+                            }
+                        }
+                    } else {
+                        let node = match &exprs[idx as usize] {
+                            ExprNode::BVar(v) => ExprNode::BVar(*v),
+                            ExprNode::Sort(l) => ExprNode::Sort(visit_level(
+                                *l, name_map, name_tbl, new_names, chain, level_map, level_tbl,
+                                new_levels, stack,
+                            )),
+                            ExprNode::Const { name, ls } => {
+                                let nn = visit_name(*name, name_map, name_tbl, new_names, chain);
+                                let mut nls = Vec::with_capacity(ls.len());
+                                for &l in ls {
+                                    nls.push(visit_level(
+                                        l, name_map, name_tbl, new_names, chain, level_map,
+                                        level_tbl, new_levels, stack,
+                                    ));
+                                }
+                                ExprNode::Const { name: nn, ls: nls }
+                            }
+                            ExprNode::App { fn_idx, arg_idx } => ExprNode::App {
+                                fn_idx: expr_map[*fn_idx as usize],
+                                arg_idx: expr_map[*arg_idx as usize],
+                            },
+                            ExprNode::Lam { bi, ty, body, .. } => ExprNode::Lam {
+                                name: 0,
+                                bi: *bi,
+                                ty: expr_map[*ty as usize],
+                                body: expr_map[*body as usize],
+                            },
+                            ExprNode::Forall { bi, ty, body, .. } => ExprNode::Forall {
+                                name: 0,
+                                bi: *bi,
+                                ty: expr_map[*ty as usize],
+                                body: expr_map[*body as usize],
+                            },
+                            ExprNode::Let {
+                                non_dep,
+                                ty,
+                                val,
+                                body,
+                                ..
+                            } => ExprNode::Let {
+                                name: 0,
+                                non_dep: *non_dep,
+                                ty: expr_map[*ty as usize],
+                                val: expr_map[*val as usize],
+                                body: expr_map[*body as usize],
+                            },
+                            ExprNode::LitNat(v) => ExprNode::LitNat(v.clone()),
+                            ExprNode::LitStr(v) => ExprNode::LitStr(v.clone()),
+                            ExprNode::Proj { sname, idx, s } => {
+                                let ns = expr_map[*s as usize];
+                                let nsn = visit_name(*sname, name_map, name_tbl, new_names, chain);
+                                ExprNode::Proj {
+                                    sname: nsn,
+                                    idx: *idx,
+                                    s: ns,
+                                }
+                            }
+                        };
+                        let h = hash_expr(&node);
+                        let id = expr_tbl.intern(new_exprs, node, h, hash_expr);
+                        expr_map[idx as usize] = id;
+                    }
+                }
+                expr_map[root as usize]
+            };
+
+            let mut new_decls = Vec::with_capacity(decls.len());
+            for d in decls {
+                let nd = match d {
+                    DeclNode::Axiom { name, lparams, ty, is_unsafe } => {
+                        let nn = visit_name(*name, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain);
+                        let lps = lparams.iter().map(|&p| visit_name(p, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain)).collect();
+                        let nty = visit_expr(*ty, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                        DeclNode::Axiom { name: nn, lparams: lps, ty: nty, is_unsafe: *is_unsafe }
+                    }
+                    DeclNode::Def { name, lparams, ty, val, hints, safety } => {
+                        let nn = visit_name(*name, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain);
+                        let lps = lparams.iter().map(|&p| visit_name(p, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain)).collect();
+                        let nty = visit_expr(*ty, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                        let nval = visit_expr(*val, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                        DeclNode::Def { name: nn, lparams: lps, ty: nty, val: nval, hints: *hints, safety: *safety }
+                    }
+                    DeclNode::Thm { name, lparams, ty, val } => {
+                        let nn = visit_name(*name, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain);
+                        let lps = lparams.iter().map(|&p| visit_name(p, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain)).collect();
+                        let nty = visit_expr(*ty, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                        let nval = visit_expr(*val, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                        DeclNode::Thm { name: nn, lparams: lps, ty: nty, val: nval }
+                    }
+                    DeclNode::Opaque { name, lparams, ty, val, is_unsafe } => {
+                        let nn = visit_name(*name, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain);
+                        let lps = lparams.iter().map(|&p| visit_name(p, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain)).collect();
+                        let nty = visit_expr(*ty, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                        let nval = visit_expr(*val, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                        DeclNode::Opaque { name: nn, lparams: lps, ty: nty, val: nval, is_unsafe: *is_unsafe }
+                    }
+                    DeclNode::Quot => DeclNode::Quot,
+                    DeclNode::Induct { lparams, num_params, is_unsafe, types } => {
+                        let lps = lparams.iter().map(|&p| visit_name(p, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain)).collect();
+                        let mut ntypes = Vec::with_capacity(types.len());
+                        for t in types {
+                            let tn = visit_name(t.name, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain);
+                            let tty = visit_expr(t.ty, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                            let mut nctors = Vec::with_capacity(t.ctors.len());
+                            for c in &t.ctors {
+                                let cn = visit_name(c.name, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain);
+                                let cty = visit_expr(c.ty, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                                nctors.push(IndCtorNode { name: cn, ty: cty });
+                            }
+                            ntypes.push(IndTypeNode { name: tn, ty: tty, ctors: nctors });
+                        }
+                        DeclNode::Induct { lparams: lps, num_params: *num_params, is_unsafe: *is_unsafe, types: ntypes }
+                    }
+                    DeclNode::MutualDef { items } => {
+                        let mut nitems = Vec::with_capacity(items.len());
+                        for it in items {
+                            let mn = visit_name(it.name, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain);
+                            let lps = it.lparams.iter().map(|&p| visit_name(p, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain)).collect();
+                            let mty = visit_expr(it.ty, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                            let mval = visit_expr(it.val, &mut self.name_map, &mut self.name_tbl, &mut new_names, &mut self.chain, &mut self.level_map, &mut self.level_tbl, &mut new_levels, &mut self.stack, &mut self.expr_map, &mut self.expr_tbl, &mut new_exprs);
+                            nitems.push(MutDefItemNode { name: mn, lparams: lps, ty: mty, val: mval, hints: it.hints, safety: it.safety });
+                        }
+                        DeclNode::MutualDef { items: nitems }
+                    }
+                };
+                new_decls.push(nd);
+            }
+            IrDoc {
+                names: new_names,
+                levels: new_levels,
+                exprs: new_exprs,
+                decls: new_decls,
+            }
+        }
+
         /// Exact bottom-up postorder parity with `canon::project`.
         pub(crate) fn project(&mut self, doc: &IrDoc, decls: &[DeclNode]) -> IrDoc {
             self.name_map.clear();
@@ -399,9 +732,10 @@ mod fast_res {
             self.expr_map.clear();
             self.expr_map.resize(doc.exprs.len(), u32::MAX);
 
-            self.name_tbl.reset(doc.names.len() * 2);
-            self.level_tbl.reset(doc.levels.len() * 2);
-            self.expr_tbl.reset(doc.exprs.len() * 2);
+            // Avoid allocating/clearing giant tables when only a slice of names/levels is reachable.
+            self.name_tbl.reset((decls.len().saturating_mul(8)).clamp(128, doc.names.len().saturating_mul(2).max(128)));
+            self.level_tbl.reset((decls.len().saturating_mul(2)).clamp(32, doc.levels.len().saturating_mul(2).max(32)));
+            self.expr_tbl.reset((decls.len().saturating_mul(16)).clamp(256, doc.exprs.len().saturating_mul(2).max(256)));
 
             let mut new_names = Vec::with_capacity(doc.names.len());
             let _ = self.name_tbl.intern(&mut new_names, NameNode::Anon, 0, hash_name);
@@ -1454,7 +1788,10 @@ pub const LEAN_435_GIT: &str = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
 
 struct Loaded {
     official_435: bool,
-    doc: IrDoc,
+    raw_pool: index::NamePool,
+    levels: Vec<lamb_olean_adapter::LevelNode>,
+    exprs: Vec<lamb_olean_adapter::ExprNode>,
+    decls: Vec<lamb_olean_adapter::DeclNode>,
     modules_loaded: usize,
     lean_version: String,
     loaded_files: Vec<std::path::PathBuf>,
@@ -1511,12 +1848,29 @@ fn validated(doc: IrDoc) -> Result<ir::IrView<'static>, OleanError> {
         .ok_or_else(|| OleanError::Format("invalid canonical IR graph".into()))
 }
 
+#[cfg(test)]
 fn validated_export(doc: &IrDoc) -> Result<ir::IrView<'static>, OleanError> {
-    // A malformed export is never accepted on fallback. Ask the original
-    // adapter for its detailed validation error only on this failure path.
     let mut scratch = fast_res::CanonScratch::new();
     validated(scratch.project(doc, &doc.decls))
         .map_err(|invalid| ir_codec::canonicalize_doc(doc).err().unwrap_or(invalid))
+}
+
+fn validated_export_raw(
+    raw_pool: &index::NamePool,
+    levels: &[lamb_olean_adapter::LevelNode],
+    exprs: &[lamb_olean_adapter::ExprNode],
+    decls: &[lamb_olean_adapter::DeclNode],
+) -> Result<ir::IrView<'static>, OleanError> {
+    let mut scratch = fast_res::CanonScratch::new();
+    validated(scratch.project_from_pool(raw_pool, levels, exprs, decls)).map_err(|invalid| {
+        let doc = IrDoc {
+            names: raw_pool.materialize_names(),
+            levels: levels.to_vec(),
+            exprs: exprs.to_vec(),
+            decls: decls.to_vec(),
+        };
+        ir_codec::canonicalize_doc(&doc).err().unwrap_or(invalid)
+    })
 }
 
 fn checked(
@@ -1574,15 +1928,19 @@ fn load_and_check_with_jobs(
     config: CheckConfig,
     official_worker_git: Option<&str>,
     jobs: Option<usize>,
+    emit_ir_sha256: bool,
 ) -> Result<(ModuleCheck, ir::IrView<'static>, bool), OleanError> {
     let start = Instant::now();
     let Loaded {
-        doc,
+        raw_pool,
+        levels,
+        exprs,
+        decls,
         modules_loaded,
         lean_version,
         official_435,
         loaded_files: _,
-    } = loader::export_module_impl(module, paths, mode)?;
+    } = par_loader::export_module_parallel(module, paths, mode, jobs.unwrap_or(1))?;
     if let Some(git) = official_worker_git {
         if git != LEAN_435_GIT || !official_435 || !cfg!(feature = "daemon-compat-435") {
             return Err(OleanError::Format(
@@ -1591,13 +1949,17 @@ fn load_and_check_with_jobs(
             ));
         }
     }
-    let view = validated_export(&doc)?;
-    drop(doc);
-    let (ir_sha256, lkir_bytes) = digest::canonical(&view).map_err(|e| {
-        ir_codec::pack_to_bin(&view.doc)
-            .err()
-            .unwrap_or_else(|| OleanError::Format(e.to_string()))
-    })?;
+    let view = validated_export_raw(&raw_pool, &levels, &exprs, &decls)?;
+    drop((raw_pool, levels, exprs, decls));
+    let (ir_sha256, lkir_bytes) = if emit_ir_sha256 {
+        digest::canonical(&view).map_err(|e| {
+            ir_codec::pack_to_bin(&view.doc)
+                .err()
+                .unwrap_or_else(|| OleanError::Format(e.to_string()))
+        })?
+    } else {
+        (String::new(), 0)
+    };
     let mmap_export_ns = start.elapsed().as_nanos();
     let decls_exported = view.decls.len();
     let mut axioms = vec![0; decls_exported.max(1)];
@@ -1652,7 +2014,7 @@ fn load_and_check(
     config: CheckConfig,
     official_worker_git: Option<&str>,
 ) -> Result<(ModuleCheck, ir::IrView<'static>, bool), OleanError> {
-    load_and_check_with_jobs(module,paths,mode,budget,config,official_worker_git,None)
+    load_and_check_with_jobs(module,paths,mode,budget,config,official_worker_git,None,true)
 }
 
 /// Direct shared checking with the strict default prelude. Declines
@@ -1665,7 +2027,20 @@ pub fn check_module_parallel(
     config: CheckConfig,
     jobs: usize,
 ) -> Result<ModuleCheck, OleanError> {
-    load_and_check_with_jobs(module,paths,mode,budget,config,None,Some(jobs)).map(|(r,_,_)|r)
+    load_and_check_with_jobs(module,paths,mode,budget,config,None,Some(jobs),true).map(|(r,_,_)|r)
+}
+
+/// Direct shared checking with optional canonical IR SHA-256 skipping (`--no-hash`).
+pub fn check_module_parallel_opts(
+    module: &str,
+    paths: &[&Path],
+    mode: ExportMode,
+    budget: u32,
+    config: CheckConfig,
+    jobs: usize,
+    emit_ir_sha256: bool,
+) -> Result<ModuleCheck, OleanError> {
+    load_and_check_with_jobs(module,paths,mode,budget,config,None,Some(jobs),emit_ir_sha256).map(|(r,_,_)|r)
 }
 
 pub fn check_module(

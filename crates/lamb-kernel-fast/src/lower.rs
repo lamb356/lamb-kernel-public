@@ -333,11 +333,11 @@ impl Import<'_, '_> {
             CONST_INDUCT => {
                 let data = ks.env.read_induct(&ks.arena,off)?;
                 let mut meta = Inductive {
-                    fields:0, ctor:0, params:data.num_params, prop:data.is_prop,observed_proof:false,
+                    fields:0, ctor:0, params:data.num_params, prop:data.is_prop, is_rec:data.is_rec, observed_proof:false,
                     positive_sort:ks.levels.is_not_zero(&ks.arena,data.sort_level)?,
                     sort_level:self.level(env,data.sort_level,0)?
                 };
-                if !data.is_rec && data.all_names_len==1 && data.num_indices==0 && data.ctors_len==1 {
+                if data.all_names_len==1 && data.num_indices==0 && data.ctors_len==1 {
                     let cn = ks.arena.get(data.ctors_off)?;
                     meta.ctor = self.name(cn)?;
                     let co = ks.env.lookup(&ks.arena,cn)?.ok_or(ErrorKind::InvalidInduct)?;
@@ -640,9 +640,26 @@ pub(crate) fn lower_with_options(
         env.sorry |= ks.pool.is_sorry_ax(&ks.arena,nmap[a as usize])?;
     }
     let builtin = |nm:u32| names.get(nm).unwrap_or(0);
+    let string_is_mk = match ks.env.lookup(&ks.arena, ks.nm_string)? {
+        Some(off) => {
+            let h = ks.env.read_header(&ks.arena, off)?;
+            if h.kind == CONST_INDUCT {
+                let d = ks.env.read_induct(&ks.arena, off)?;
+                d.ctors_len == 1 && ks.arena.get(d.ctors_off)? == ks.nm_string_mk
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
     env.builtins = Builtins {
         nat:plan.nat,string:plan.string,zero:builtin(ks.nm_nat_zero),succ:builtin(ks.nm_nat_succ),
         bool_true:builtin(ks.nm_bool_true),bool_false:builtin(ks.nm_bool_false),
+        char_ty:builtin(ks.nm_char),char_of_nat:builtin(ks.nm_char_of_nat),
+        list_nil:builtin(ks.nm_list_nil),list_cons:builtin(ks.nm_list_cons),
+        list_nil_0:SENTINEL,list_cons_0:SENTINEL,
+        string_mk:builtin(ks.nm_string_mk),string_of_list:plan.string_of_list,
+        string_is_mk,
         nat_ops:[ks.nm_nat_add,ks.nm_nat_sub,ks.nm_nat_mul,ks.nm_nat_pow,ks.nm_nat_div,ks.nm_nat_mod,ks.nm_nat_beq,ks.nm_nat_ble].map(builtin),
         quot:plan.quot
     };
@@ -706,6 +723,28 @@ pub(crate) fn lower_with_options(
     }
     env.group_tasks();
     for (id,h) in headers {import.hydrate(&mut env,id,h)?;}
+    let (list_nil, list_cons) = (env.builtins.list_nil, env.builtins.list_cons);
+    if list_nil != 0
+        && list_cons != 0
+        && env.entry(list_nil).arity() == 1
+        && env.entry(list_cons).arity() == 1
+        && env.nodes.len() + 2 < MAX_NODES
+    {
+        let z_lvl = env
+            .levels
+            .iter()
+            .position(|l| matches!(l, LevelView::Zero))
+            .map(|i| i as u32)
+            .unwrap_or_else(|| {
+                let i = env.levels.len() as u32;
+                env.levels.push(LevelView::Zero);
+                i
+            });
+        let z_list = env.lists.len() as u32;
+        env.lists.push(z_lvl);
+        env.builtins.list_nil_0 = env.append(Node::new(CONST, list_nil, z_list, 1))?;
+        env.builtins.list_cons_0 = env.append(Node::new(CONST, list_cons, z_list, 1))?;
+    }
     env.compat_lean4 = compat_lean4;
     if !compat_lean4 {
         for entry in &env.entries {

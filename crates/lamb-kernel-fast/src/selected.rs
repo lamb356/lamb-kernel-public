@@ -35,7 +35,7 @@ pub(crate) fn selected(
                 let val=ks.resolve_ir_expr(view,val)?;
                 ks.env.insert_def(&mut ks.arena,nm,params,len,ty,val,hints,safety)?;
             }
-            DeclRef::Thm{..} => {ks.env.insert_thm(&mut ks.arena,nm,params,len,ty,0)?;}
+            DeclRef::Thm{..} => {ks.env.insert_thm(&mut ks.arena,nm,params,len,ty,SENTINEL)?;}
             DeclRef::Opaque{..} => {ks.env.insert_opaque(&mut ks.arena,nm,params,len,ty,0,false)?;}
             _=>return Err(ErrorKind::Other),
         }

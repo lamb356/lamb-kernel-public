@@ -57,13 +57,8 @@ impl Eval<'_> {
     fn check_term(&mut self,t:Term,expected:Term,d:u16) -> Checked<()> {
         if matches!(t.kind(),LOCAL|CONST|SORT|NAT|BIG|STR) {
             let ty=self.infer(t,d)?;
-            if ty==expected {return Ok(());}
-            let saved=self.bound;
-            let mark=self.mark();
-            let verdict=if self.equal(ty,expected,d+1)? {Ok(())} else {Err(ErrorKind::AppTypeMismatch)};
-            self.bound=saved;
-            self.release(mark)?;
-            return verdict;
+            if ty==expected || self.same_closure(ty,expected) {return Ok(());}
+            return self.check_eq_scoped(ty,expected,d);
         }
         let saved=self.bound;
         let mark=self.mark();
@@ -71,9 +66,18 @@ impl Eval<'_> {
             self.check_loop(t,expected,d)
         } else {
             let ty=self.infer(t,d)?;
-            if ty==expected || self.equal(ty,expected,d+1)? {Ok(())}
+            if ty==expected || self.same_closure(ty,expected) || self.equal(ty,expected,d+1)? {Ok(())}
             else {Err(ErrorKind::AppTypeMismatch)}
         };
+        self.bound=saved;
+        self.release(mark)?;
+        verdict
+    }
+    #[inline(never)]
+    fn check_eq_scoped(&mut self,ty:Term,expected:Term,d:u16) -> Checked<()> {
+        let saved=self.bound;
+        let mark=self.mark();
+        let verdict=if self.equal(ty,expected,d+1)? {Ok(())} else {Err(ErrorKind::AppTypeMismatch)};
         self.bound=saved;
         self.release(mark)?;
         verdict
@@ -301,7 +305,17 @@ impl Eval<'_> {
                 let domain=pn.a;
                 if i+1<n {self.charge(domain);}
                 let dom=self.close(domain,pi.ctx);
-                self.check_term(x,dom,d+1)?;
+                if x.kind()==LOCAL {
+                    #[cfg(feature="trace")] {self.stats[1]+=1;}
+                    self.step(d+1)?;
+                    self.visited+=1;
+                    let aty=self.local(x).ty;
+                    if aty!=dom && !self.same_closure(aty,dom) {
+                        self.check_eq_scoped(aty,dom,d+1)?;
+                    }
+                } else {
+                    self.check_term(x,dom,d+1)?;
+                }
             }
             let codomain=pn.b;
             ty=self.codomain_node(pi,pn,x,d+1)?;

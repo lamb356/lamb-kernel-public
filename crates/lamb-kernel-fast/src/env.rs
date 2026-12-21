@@ -74,6 +74,7 @@ pub(crate) struct Inductive {
     pub ctor: u32,
     pub params: u32,
     pub prop: bool,
+    pub is_rec: bool,
     pub positive_sort: bool,
     pub observed_proof: bool,
     pub sort_level:u32,
@@ -110,6 +111,15 @@ pub(crate) struct Builtins {
     pub succ: u32,
     pub bool_true: u32,
     pub bool_false: u32,
+    pub char_ty: u32,
+    pub char_of_nat: u32,
+    pub list_nil: u32,
+    pub list_cons: u32,
+    pub list_nil_0: u32,
+    pub list_cons_0: u32,
+    pub string_mk: u32,
+    pub string_of_list: u32,
+    pub string_is_mk: bool,
     pub nat_ops: [u32;8],
     pub quot: [u32;4],
 }
@@ -137,6 +147,7 @@ pub(crate) struct SharedEnv {
     pub modes:Vec<u8>,
     pub prop_result:Vec<u64>,
     pub has_observed_proof:bool,
+    pub has_unit_like:bool,
     pub compat_lean4:bool,
     pub params: Vec<u32>,
     pub levels: Vec<LevelView>,
@@ -634,6 +645,7 @@ impl SharedEnv {
             else {0}
         }).collect();
         self.has_observed_proof = self.ind.iter().any(|m| m.observed_proof);
+        self.has_unit_like = self.ind.iter().any(|m| !m.prop && !m.is_rec && m.ctor != 0 && m.fields == 0);
         self.prop_result = vec![0u64; self.entries.len().div_ceil(64)];
         for i in 1..self.entries.len() {
             let entry = self.entries[i];

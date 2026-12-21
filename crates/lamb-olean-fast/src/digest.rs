@@ -96,7 +96,7 @@ impl<'a> StrPool<'a> {
 
 struct DigestWriter {
     context: Context,
-    buffer: [u8; 8192],
+    buffer: [u8; 32768],
     cursor: usize,
     size: usize,
 }
@@ -163,7 +163,7 @@ pub(super) fn canonical(v: &IrView<'_>) -> Result<(String, usize), IrError> {
     let size = header.total_bytes()?;
     let mut w = DigestWriter {
         context: Context::new(&SHA256),
-        buffer: [0; 8192],
+        buffer: [0; 32768],
         cursor: 0,
         size: 0,
     };

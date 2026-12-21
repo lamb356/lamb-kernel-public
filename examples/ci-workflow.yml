@@ -1,0 +1,39 @@
+# Example GitHub Actions workflow using lamb-kernel-v2 incremental decl cache
+# and optional LAMBCERT2 CIQ proof certificate verification.
+# Copy into your repository at .github/workflows/verify-lean-kernel.yml.
+name: Verify Lean Kernel (lamb-kernel-v2)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      LKIR_FILE: path/to/module.lkir
+      DECL_CACHE_DIR: .cache/lamb-decl-cache
+      CERT_OUT: module.lambcert2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore declaration Merkle cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DECL_CACHE_DIR }}
+          key: lamb-dcache-${{ runner.os }}-${{ hashFiles(env.LKIR_FILE) }}
+          restore-keys: |
+            lamb-dcache-${{ runner.os }}-
+
+      - name: Check with incremental decl cache + emit LAMBCERT2 certificate
+        run: |
+          lamb-kernel-v2 check "${{ env.LKIR_FILE }}" \
+            --decl-cache-dir "${{ env.DECL_CACHE_DIR }}" \
+            --jobs auto \
+            --emit-cert-v2 "${{ env.CERT_OUT }}"
+
+      - name: Independently verify LAMBCERT2 certificate (CIQ fragment)
+        if: env.CERT_OUT != ''
+        run: |
+          lamb_cert_check_v2 --standard-ciq "${{ env.CERT_OUT }}"

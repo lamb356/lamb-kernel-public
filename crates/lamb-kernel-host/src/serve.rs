@@ -5,7 +5,7 @@
 //! over a private (`0o600`) Unix socket or `--stdio`.
 
 use crate::{
-    args::{Args, Compat, Format},
+    args::{Args, Compat, Format, HashMode},
     decl_cache::DeclCacheStore,
     jobs::{self, Worker},
     report::{self, line, KERNEL},
@@ -94,6 +94,7 @@ impl Drop for BoundSocket {
 
 pub struct ServerState {
     default_compat: Compat,
+    default_hash_mode: HashMode,
     default_jobs: usize,
     default_budget: u32,
     default_config: CheckConfig,
@@ -119,6 +120,7 @@ impl ServerState {
         };
         let mut state = Self {
             default_compat: args.compat,
+            default_hash_mode: args.hash_mode,
             default_jobs: args.jobs,
             default_budget: args.budget,
             default_config: args.config,
@@ -249,6 +251,14 @@ impl ServerState {
             }
         };
         let no_hash = req.get("no_hash").and_then(Value::as_bool).unwrap_or(false);
+        let hash_mode = match req.get("hash").and_then(Value::as_str) {
+            None => self.default_hash_mode,
+            Some("tree") => HashMode::Tree,
+            Some("linear") => HashMode::Linear,
+            Some(other) => {
+                return json!({"ok":false,"op":"check","error_kind":"cli_error","error_detail":format!("invalid hash '{other}', expected tree|linear"),"kernel":KERNEL,"schema":SERVE_SCHEMA});
+            }
+        };
         let budget = req
             .get("arena_words")
             .and_then(Value::as_u64)
@@ -276,6 +286,7 @@ impl ServerState {
             jobs: jobs::available(jobs_n, budget),
             compat,
             no_hash,
+            hash_mode,
             dedup: use_dedup,
             ..Args::default()
         };
@@ -290,6 +301,10 @@ impl ServerState {
                     }
                     out["ok"] = json!(true);
                     out["op"] = json!("check");
+                    out["hash_mode"] = json!(stats.hash_mode.unwrap_or("tree"));
+                    if let Some(ref tsha) = stats.tree_sha256 {
+                        out["tree_sha256"] = json!(tsha);
+                    }
                     out["decl_cache_total_decls"] = json!(stats.total_decls);
                     out["decl_cache_hits"] = json!(stats.hits);
                     out["decl_cache_hit_decls"] = json!(stats.hits);

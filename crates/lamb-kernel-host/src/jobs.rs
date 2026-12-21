@@ -2,11 +2,10 @@
 //! needs a budget-sized arena, which each worker can reuse across files.
 use crate::{args::Format, json::json_bytes_to_lkir_bin, prelude::valid_prelude, Args};
 use lamb_kernel_core::{
-    check_ir_view_in_arena,
     ir::{sha256_hex, IrView, IR_MAGIC},
     CheckOutcome, ErrorKind,
 };
-use lamb_kernel_fast::{DedupCache, DedupStats, RunOptions};
+use lamb_kernel_fast::{check_scalar_wire, DedupCache, DedupStats, RunOptions};
 use ring::digest::{self, SHA256};
 use serde_json::{json, Value};
 use std::{
@@ -441,7 +440,7 @@ impl Worker {
         if self.arena.len() != budget as usize {
             self.arena = vec![0; budget as usize];
         }
-        let mut result=check_ir_view_in_arena(view,&mut self.arena,config,&mut self.ids);
+        let mut result = check_scalar_wire(view, &mut self.arena, config, &mut self.ids);
         result.arena_words_peak = result.arena_words_peak.max(view.n_exprs());
         result
     }

@@ -22,9 +22,9 @@ fn ranks(mut subset:u64,all:u64) -> u64 {
 impl SharedEnv {
     pub fn templates(&mut self) {
         let n=self.nodes.len();
-        // 4-way set-associative lookup in the same memory budget (up to 512 KiB).
+        // 4-way set-associative lookup (up to 2 MiB for >262K-node modules).
         // High 6 bits of each u32 slot hold a hash tag to skip 63/64 collisions.
-        let buckets=(n.next_power_of_two().clamp(128,1<<17))>>2;
+        let buckets=(n.next_power_of_two().clamp(128,1<<19))>>2;
         let mask=buckets-1;
         let mut lookup=vec![[u32::MAX;4];buckets];
         let mut var=u32::MAX;
@@ -54,7 +54,8 @@ impl SharedEnv {
                     0,
                 ),
             };
-            let h=x.wrapping_mul(0x9e3779b1)^y.wrapping_mul(0x85ebca77)^z.wrapping_mul(0xc2b2ae35)^u32::from(node.tag);
+            let am=cur.meta.free;
+            let h=x.wrapping_mul(0x9e3779b1)^y.wrapping_mul(0x85ebca77)^z.wrapping_mul(0xc2b2ae35)^(am.count_ones()<<4)^u32::from(node.tag);
             // 6-bit tag above 25-bit node id; cap at 0x7e so packed != u32::MAX.
             let tag=(h>>25)&0x7e;
             let packed=id|(tag<<25);
@@ -74,6 +75,8 @@ impl SharedEnv {
                                 old.a==x && old.b==y && self.nodes[old.c as usize].meta.shape==z
                             }
                             LET => {
+                                let bm=old_nm.meta.free;
+                                if am!=bm && am.count_ones()!=bm.count_ones() { false } else {
                                 let oa=self.nodes[old.a as usize].meta;
                                 let ob=self.nodes[old.b as usize].meta;
                                 let oc=self.nodes[old.c as usize].meta;
@@ -81,13 +84,10 @@ impl SharedEnv {
                                     let ca=self.nodes[node.a as usize].meta;
                                     let cb=self.nodes[node.b as usize].meta;
                                     let cc=self.nodes[node.c as usize].meta;
-                                    let am=cur.meta.free;
-                                    let bm=old_nm.meta.free;
                                     if am==bm {
                                         ca.free==oa.free && cb.free==ob.free && (cc.free>>1)==(oc.free>>1) && (cc.free&1)==(oc.free&1)
                                     } else {
-                                        am.count_ones()==bm.count_ones()
-                                            && (cc.free&1)==(oc.free&1)
+                                        (cc.free&1)==(oc.free&1)
                                             && ca.free.count_ones()==oa.free.count_ones()
                                             && cb.free.count_ones()==ob.free.count_ones()
                                             && (cc.free>>1).count_ones()==(oc.free>>1).count_ones()
@@ -96,15 +96,16 @@ impl SharedEnv {
                                             && ranks(cc.free>>1,am)==ranks(oc.free>>1,bm)
                                     }
                                 } else { false }
+                                }
                             }
                             _ => {
-                                let ca=self.nodes[node.a as usize].meta;
-                                let cb=self.nodes[node.b as usize].meta;
+                                let bm=old_nm.meta.free;
+                                if am!=bm && am.count_ones()!=bm.count_ones() { false } else {
                                 let oa=self.nodes[old.a as usize].meta;
                                 let ob=self.nodes[old.b as usize].meta;
                                 if oa.shape==x && ob.shape==y {
-                                    let am=cur.meta.free;
-                                    let bm=old_nm.meta.free;
+                                    let ca=self.nodes[node.a as usize].meta;
+                                    let cb=self.nodes[node.b as usize].meta;
                                     let a0=ca.free;
                                     let b0=oa.free;
                                     let a1=cb.free;
@@ -113,12 +114,13 @@ impl SharedEnv {
                                     if am==bm {
                                         a0==b0 && (a1>>bind)==(b1>>bind)
                                     } else {
-                                        am.count_ones()==bm.count_ones() && a1&bind==b1&bind
+                                        a1&bind==b1&bind
                                             && a0.count_ones()==b0.count_ones()
                                             && (a1>>bind).count_ones()==(b1>>bind).count_ones()
                                             && ranks(a0,am)==ranks(b0,bm) && ranks(a1>>bind,am)==ranks(b1>>bind,bm)
                                     }
                                 } else { false }
+                                }
                             }
                         };
                         if matched {

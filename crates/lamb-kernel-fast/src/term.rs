@@ -146,6 +146,7 @@ pub(crate) struct Eval<'a> {
     charge_work:Box<[(u32,u16)]>,
     charge_gen:u32,
     pub row:u32,
+    pub no_nat_add_unfold:bool,
     var_cache: Box<[std::cell::Cell<(u64, Term)>]>,
     var_shift:u8,
     fuel:u32,
@@ -223,8 +224,10 @@ impl<'a> Eval<'a> {
     pub fn with_scratch(env:&'a SharedEnv, buf:&'a mut [u32], mut s: EvalScratch) -> Checked<Self> {
         let p=env.nodes.len().next_power_of_two().ilog2().saturating_sub(3).clamp(5,11);
         let large=env.nodes.len()>32768;
-        let pm=if large {12} else {p};
+        let pm_inf=if large {10} else {p};
+        let pm_whnf=if large {10} else {p};
         let peq=if large {12} else {p};
+        let p_inst=p.min(8);
         let alias_pow=if large {p.saturating_sub(1)} else {p.saturating_sub(2)};
         let (vc_len,var_shift)=if large {(1024,22)} else {(512,23)};
         if buf.len()>UNIVERSE_WORDS || env.levels.len()>UNIVERSE_WORDS {return Err(ErrorKind::ArenaOom);}
@@ -254,10 +257,10 @@ impl<'a> Eval<'a> {
         if s.aliases.len() != al_len { s.aliases = vec![EMPTY_ALIAS; al_len].into_boxed_slice(); s.alias_gen = 1; }
         let p9 = p.min(9);
         if s.binders.words() != (1usize << p9) * 16 { s.binders = Memo::new(p9); } else { s.binders.counts = Default::default(); }
-        if s.inst.words() != (1usize << p9.saturating_sub(1)) * 16 { s.inst = Unary::new(p9); } else { s.inst.counts = Default::default(); }
-        if s.infer_memo.words() != (1usize << pm.saturating_sub(1)) * 16 { s.infer_memo = Unary::new(pm); } else { s.infer_memo.counts = Default::default(); }
+        if s.inst.words() != (1usize << p_inst.saturating_sub(1)) * 16 { s.inst = Unary::new(p_inst); } else { s.inst.counts = Default::default(); }
+        if s.infer_memo.words() != (1usize << pm_inf.saturating_sub(1)) * 16 { s.infer_memo = Unary::new(pm_inf); } else { s.infer_memo.counts = Default::default(); }
         if s.checked.words() != (1usize << p9.saturating_sub(1)) * 16 { s.checked = Unary::new(p9); } else { s.checked.counts = Default::default(); }
-        if s.whnf_memo.words() != (1usize << pm.saturating_sub(1)) * 16 { s.whnf_memo = Unary::new(pm); } else { s.whnf_memo.counts = Default::default(); }
+        if s.whnf_memo.words() != (1usize << pm_whnf.saturating_sub(1)) * 16 { s.whnf_memo = Unary::new(pm_whnf); } else { s.whnf_memo.counts = Default::default(); }
         if s.eq_memo.words() != (1usize << peq.saturating_sub(1)) * 16 { s.eq_memo = crate::cache::Equality::new(peq); } else { s.eq_memo.counts = Default::default(); }
         if s.charge_cache.len() != 1024 { s.charge_cache = vec![(SENTINEL, 0); 1024].into_boxed_slice(); }
         else { s.charge_cache.fill((SENTINEL, 0)); }
@@ -278,7 +281,7 @@ impl<'a> Eval<'a> {
             infer_memo:s.infer_memo,checked:s.checked,whnf_memo:s.whnf_memo,eq_memo:s.eq_memo,
             visited:0,substitutions:0,charge_cache:s.charge_cache,
             charge_visited:s.charge_visited,charge_work:s.charge_work,charge_gen:s.charge_gen,
-            row:0,var_cache:s.var_cache,var_shift,fuel:MAX_WORK,peak:0,#[cfg(feature="trace")] hist:std::env::var_os("LAMB_HIST").map(|_|vec![[0;5];env.nodes.len()]),#[cfg(feature="trace")] stats:[0;18]};
+            row:0,no_nat_add_unfold:false,var_cache:s.var_cache,var_shift,fuel:MAX_WORK,peak:0,#[cfg(feature="trace")] hist:std::env::var_os("LAMB_HIST").map(|_|vec![[0;5];env.nodes.len()]),#[cfg(feature="trace")] stats:[0;18]};
         let bytes=16*(MAX_FRAMES+MAX_LOCALS+MAX_PAIRS+MAX_PROJECTIONS+MAX_INTS)
             +8*MAX_BLOCKS+4*(MAX_LEVEL_ARGS+2*UNIVERSE_WORDS+eval.table_words());
         let worker_cap=if env.nodes.len()>4096 {4<<20} else {WORKER_BYTES};
@@ -327,6 +330,7 @@ impl<'a> Eval<'a> {
     }
     pub fn start(&mut self,row:u32,first:bool) -> Checked<()> {
         self.row=row;
+        self.no_nat_add_unfold=false;
         self.substitutions=0;
         #[cfg(feature="trace")] if let Some(v)=&mut self.hist {v.fill([0;5]);}
         #[cfg(feature="trace")] {self.stats=[0;18];}
@@ -644,7 +648,7 @@ impl<'a> Eval<'a> {
         Term {code:id,ctx}
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn var(&self,ctx:u32,i:u32) -> Term {
         let f=self.frames[ctx as usize];
         if f.width==0 {
@@ -777,15 +781,15 @@ impl<'a> Eval<'a> {
     pub fn same_closure(&self,a:Term,b:Term) -> bool {
         if a==b {return true;}
         if (a.code ^ b.code) >= (1<<SHIFT) {return false;}
-        if a.dynamic() && a.kind()!=PI {return false;}
-        if a.code==b.code && (a.code & (DYNAMIC | OPEN))==0 {
-            return (a.code & ULEV)==0
-                || self.frames[a.ctx as usize].levels==self.frames[b.ctx as usize].levels;
-        }
+        if a.code==b.code && (a.code & (DYNAMIC | OPEN | ULEV))==0 {return true;}
         self.same_closure_slow(a,b)
     }
     #[inline(never)]
     fn same_closure_slow(&self,a:Term,b:Term) -> bool {
+        if a.dynamic() && a.kind()!=PI {return false;}
+        if a.code==b.code && (a.code & (DYNAMIC | OPEN))==0 {
+            return self.frames[a.ctx as usize].levels==self.frames[b.ctx as usize].levels;
+        }
         let ma=self.env.meta(a.index());
         let (mut mask,other)=if a.code!=b.code {
             let mb=self.env.meta(b.index());
@@ -839,6 +843,14 @@ impl<'a> Eval<'a> {
         }
         true
     }
+    #[cold]
+    #[inline(never)]
+    fn reserve_frames(&mut self) {
+        if self.frames.capacity()<MAX_FRAMES {
+            self.frames.reserve_exact(MAX_FRAMES-self.frames.len());
+            self.skew.reserve_exact(MAX_FRAMES-self.skew.len());
+        }
+    }
     #[inline]
     pub fn enter(&mut self,body:u32,mut ctx:u32,arg:Term) -> Checked<Term> {
         if body<1<<SHIFT {return Ok(if body==0 {arg} else {self.var(ctx,body-1)});}
@@ -867,10 +879,7 @@ impl<'a> Eval<'a> {
         let (jump,span)=if ctx as usize+1==next && p.width==0 && p.span<255 {
             (p.jump,p.span+1)
         } else {(ctx as u16,1)};
-        if self.frames.len()==32768 && self.frames.capacity()<MAX_FRAMES {
-            self.frames.reserve_exact(MAX_FRAMES-32768);
-            self.skew.reserve_exact(MAX_FRAMES-32768);
-        }
+        if self.frames.len()==32768 {self.reserve_frames();}
         let skip=if p.width==0 && ctx!=0 {
             let (j1,s1)=self.skew[ctx as usize];
             if s1!=0 && s1<16384 {
@@ -899,7 +908,7 @@ impl<'a> Eval<'a> {
         Ok((self.bind_block(body,f.ctx,k,arg)?,k))
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn bind_block(&mut self,body:u32,parent:u32,k:usize,arg:impl Fn(usize)->Term) -> Checked<Term> {
         debug_assert!((1..64).contains(&k));
         self.charge(body);
@@ -940,10 +949,7 @@ impl<'a> Eval<'a> {
                 self.blocks.push(x);
             }
         }
-        if self.frames.len()==32768 && self.frames.capacity()<MAX_FRAMES {
-            self.frames.reserve_exact(MAX_FRAMES-32768);
-            self.skew.reserve_exact(MAX_FRAMES-32768);
-        }
+        if self.frames.len()==32768 {self.reserve_frames();}
         self.frames.push(Frame{parent:ctx as u16,levels,arg:Term::nat(start as u32),width:len as u8,span:u8::from(sparse),jump:0});
         self.skew.push((0,0));
         Ok(self.close(body,next as u32))
@@ -1044,10 +1050,7 @@ impl<'a> Eval<'a> {
             }
         }
         self.inst_index[key]=idx;
-        if self.frames.len()==32768 && self.frames.capacity()<MAX_FRAMES {
-            self.frames.reserve_exact(MAX_FRAMES-32768);
-            self.skew.reserve_exact(MAX_FRAMES-32768);
-        }
+        if self.frames.len()==32768 {self.reserve_frames();}
         self.frames.push(Frame {parent:BASE,levels:idx as u16,arg:Term{code:n.a,ctx:first as u32},width:255,span:0,jump:0});
         self.skew.push((0,0));
         self.inst.put(t,false,Term::nat(idx));

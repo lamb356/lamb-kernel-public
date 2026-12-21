@@ -139,9 +139,12 @@ fn mix64_bytes(mut h: u64, bs: &[u8]) -> u64 {
 // Implicitly synthesized builtins (literals + Nat.beq/ble booleans).
 // `nat_ops` and `quot` only trigger on explicit `Const` references already in the cone.
 #[inline]
-fn builtin_slots(env: &SharedEnv) -> [u32; 6] {
+fn builtin_slots(env: &SharedEnv) -> [u32; 12] {
     let b = &env.builtins;
-    [b.nat, b.string, b.zero, b.succ, b.bool_true, b.bool_false]
+    [
+        b.nat, b.string, b.zero, b.succ, b.bool_true, b.bool_false,
+        b.char_ty, b.char_of_nat, b.list_nil, b.list_cons, b.string_mk, b.string_of_list,
+    ]
 }
 
 #[inline]
@@ -608,7 +611,8 @@ impl DedupSnap {
                         rh.u32(
                             u32::from(ind.prop)
                                 | (u32::from(ind.positive_sort) << 1)
-                                | (u32::from(ind.observed_proof) << 2),
+                                | (u32::from(ind.observed_proof) << 2)
+                                | (u32::from(ind.is_rec) << 3),
                         );
                         rh.mix(level_h[ind.sort_level as usize]);
                         feed_slot_ref_h128(&mut rh, ind.ctor, self_row, &entry_fp);
@@ -1158,6 +1162,7 @@ fn rows_eq(
                 if ia.params != ib.params
                     || ia.fields != ib.fields
                     || ia.prop != ib.prop
+                    || ia.is_rec != ib.is_rec
                     || ia.positive_sort != ib.positive_sort
                     || ia.observed_proof != ib.observed_proof
                     || !levels_eq(sa, ia.sort_level, sb, ib.sort_level)
@@ -1923,6 +1928,22 @@ pub fn check_with_options(
     check_tables(&Input::Wire(*view), budget, config, axioms, jobs, opts)
 }
 
+/// Scalar fallback checker over a validated wire IR view using the patched
+/// `lamb-kernel-fast` `decls`/`vm` rules (leaving `lamb-kernel-core` frozen).
+pub fn check_scalar_wire(
+    view: &Wire<'_>,
+    arena: &mut [u32],
+    config: CheckConfig,
+    axioms: &mut [u32],
+) -> CheckOutcome {
+    let rows: Vec<u32> = (0..view.n_decls()).collect();
+    let wrapped = crate::ir::IrView {
+        all: Input::Wire(*view),
+        rows: &rows,
+    };
+    crate::decls::check_ir_view(&wrapped, arena, config, axioms)
+}
+
 /// The same checks over a validated canonical document, with no LKIR byte buffer.
 #[cfg(feature = "typed")]
 pub fn check_typed(
@@ -2288,6 +2309,7 @@ mod dedup_tests {
                 ctor: 2,
                 params: 0,
                 prop: true,
+                is_rec: false,
                 positive_sort: false,
                 observed_proof: false,
                 sort_level: 0,

@@ -50,8 +50,8 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
     if let Some(dcache_dir) = args.decl_cache_dir {
         let mut worker = Worker::new(args.jobs);
         let start = Instant::now();
-        // Fast CLI path (no `--emit-cert`): overlap `exe_sha` with parallel file read + tree_sha256!
-        if args.emit_cert.is_none() {
+        // Fast CLI path (no cert emission): overlap `exe_sha` with single-pass read + tree_sha256!
+        if args.emit_cert.is_none() && args.emit_cert_v2.is_none() && args.emit_cert_v3.is_none() {
             let (store_res, prehash) = if args.jobs > 1 {
                 thread::scope(|s| {
                     let h = s.spawn(|| decl_cache::DeclCacheStore::open(dcache_dir));
@@ -84,6 +84,10 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
                 perf["decl_cache_manifest_hit"] = json!(stats.manifest_hit);
                 perf["decl_cache_delta_reused_decls"] = json!(stats.delta_reused_decls);
                 perf["decl_cache_full_fallback"] = json!(stats.full_fallback);
+                perf["hash_mode"] = json!(stats.hash_mode.unwrap_or("tree"));
+                if let Some(ref tsha) = stats.tree_sha256 {
+                    perf["tree_sha256"] = json!(tsha);
+                }
                 perf["decl_cache_phases_ns"] = stats.phases.to_json();
                 if args.compat.is_lean4() {
                     perf["compat"] = json!("lean4");
@@ -93,6 +97,10 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
             let mut out = report::fields(&oc, sha.as_deref());
             out["used_axioms"] = json!(axioms);
             out["first_error_decl"] = json!(first_err);
+            out["hash_mode"] = json!(stats.hash_mode.unwrap_or("tree"));
+            if let Some(ref tsha) = stats.tree_sha256 {
+                out["tree_sha256"] = json!(tsha);
+            }
             if args.compat.is_lean4() {
                 out["compat"] = json!("lean4");
             }
@@ -123,6 +131,18 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
             if oc.accepted {
                 let (cert_text, _) = cert::emit_cert(&view, sha.as_deref(), args.compat.is_lean4());
                 write(args, "--emit-cert", cert_path, cert_text.as_bytes(), err_sha)?;
+            }
+        }
+        if let Some(cert_path) = args.emit_cert_v2 {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert_v2(&view, sha.as_deref(), args.compat.is_lean4());
+                write(args, "--emit-cert-v2", cert_path, cert_text.as_bytes(), err_sha)?;
+            }
+        }
+        if let Some(cert_path) = args.emit_cert_v3 {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert_v3(&view, sha.as_deref(), args.compat.is_lean4());
+                write(args, "--emit-cert-v3", cert_path, cert_text.as_bytes(), err_sha)?;
             }
         }
         if let Some(path) = args.perf {
@@ -220,6 +240,18 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
                 write(args, "--emit-cert", cert_path, cert_text.as_bytes(), &sha)?;
             }
         }
+        if let Some(cert_path) = args.emit_cert_v2 {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert_v2(&view, out_sha, args.compat.is_lean4());
+                write(args, "--emit-cert-v2", cert_path, cert_text.as_bytes(), &sha)?;
+            }
+        }
+        if let Some(cert_path) = args.emit_cert_v3 {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert_v3(&view, out_sha, args.compat.is_lean4());
+                write(args, "--emit-cert-v3", cert_path, cert_text.as_bytes(), &sha)?;
+            }
+        }
         if args.no_hash {
             out["ir_sha256"] = serde_json::Value::Null;
         }
@@ -234,12 +266,20 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
         return Ok(report::exit(&oc));
     }
     let view = jobs::validate(&bin).map_err(malformed)?;
-    let (oc, ids, elapsed, sha) = if args.no_hash {
+    let (oc, ids, elapsed, sha, tree_sha) = if args.no_hash {
         let mut worker = Worker::new(args.jobs);
         let start = Instant::now();
         let oc = worker.check(&view, args);
         let elapsed = start.elapsed().as_nanos();
-        (oc, worker.ids, elapsed, None)
+        (oc, worker.ids, elapsed, None, None)
+    } else if args.hash_mode == args::HashMode::Tree {
+        let mut worker = Worker::new(args.jobs);
+        let start = Instant::now();
+        let oc = worker.check(&view, args);
+        let elapsed = start.elapsed().as_nanos();
+        let (t, _lin) = decl_cache::compute_tree_sha_bytes(&bin, args.jobs);
+        let thex = String::from_utf8(lamb_kernel_core::ir::sha256_hex(&t).to_vec()).unwrap();
+        (oc, worker.ids, elapsed, None, Some(thex))
     } else {
         thread::scope(|scope| {
             let hash = if args.jobs > 1 && bin.len() >= 65_536 {
@@ -255,12 +295,16 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
             let oc = worker.check(&view, args);
             let elapsed = start.elapsed().as_nanos();
             let sha = hash.map_or_else(|| jobs::digest(&bin), |h| h.join().unwrap());
-            (oc, worker.ids, elapsed, Some(sha))
+            (oc, worker.ids, elapsed, Some(sha), None)
         })
     };
     let err_sha = sha.as_deref().unwrap_or("");
     if let Some(path) = args.perf {
         let mut perf = report::check_perf(&oc, elapsed, sha.as_deref());
+        if let Some(ref tsha) = tree_sha {
+            perf["tree_sha256"] = json!(tsha);
+            perf["hash_mode"] = json!("tree");
+        }
         if args.compat.is_lean4() {
             perf["compat"] = json!("lean4");
         }
@@ -273,7 +317,23 @@ fn check(args: &Args<'_>) -> Result<u8, u8> {
             write(args, "--emit-cert", cert_path, cert_text.as_bytes(), err_sha)?;
         }
     }
+    if let Some(cert_path) = args.emit_cert_v2 {
+        if oc.accepted {
+            let (cert_text, _) = cert::emit_cert_v2(&view, sha.as_deref(), args.compat.is_lean4());
+            write(args, "--emit-cert-v2", cert_path, cert_text.as_bytes(), err_sha)?;
+        }
+    }
+    if let Some(cert_path) = args.emit_cert_v3 {
+        if oc.accepted {
+            let (cert_text, _) = cert::emit_cert_v3(&view, sha.as_deref(), args.compat.is_lean4());
+            write(args, "--emit-cert-v3", cert_path, cert_text.as_bytes(), err_sha)?;
+        }
+    }
     let mut out = report::check(&view, &oc, &ids, sha.as_deref());
+    if let Some(ref tsha) = tree_sha {
+        out["tree_sha256"] = json!(tsha);
+        out["hash_mode"] = json!("tree");
+    }
     if args.compat.is_lean4() {
         out["compat"] = json!("lean4");
     }
@@ -392,10 +452,13 @@ fn batch(args: &Args<'_>) -> Result<u8, u8> {
                 out_json: None,
                 check: false,
                 no_hash: true,
+                hash_mode: args.hash_mode,
                 dedup: args.dedup,
                 cache_dir: None,
                 decl_cache_dir: None,
                 emit_cert: None,
+                emit_cert_v2: None,
+                emit_cert_v3: None,
                 socket: None,
                 stdio: false,
                 preload_modules: Vec::new(),
@@ -528,36 +591,53 @@ fn olean(args: &Args<'_>) -> Result<u8, u8> {
     let refs: Vec<_> = search.iter().map(PathBuf::as_path).collect();
     // Export requests still use the canonical encoder. Pure checks use
     // the typed DAG directly and stream the digest without a wire buffer.
-    if args.check && args.out_lkir.is_none() && args.out_json.is_none() {
-        let direct=lamb_olean_fast::check_module_parallel(module,&refs,mode,args.budget,args.config,args.jobs)
-            .map_err(|e| error(args,"olean_error",&e.to_string(),""))?;
-        let sha=&direct.ir_sha256;
-        let oc=direct.outcome;
-        let mut checked=report::fields(&oc,Some(sha));
-        checked["used_axioms"]=json!(direct.used_axioms);
-        checked["first_error_decl"]=json!(direct.first_error_decl);
-        let mut out=json!({
-            "decls_exported":direct.decls_exported,
-            "ir_sha256":sha,
-            "lean_version":direct.lean_version,
-            "lkir_bytes":direct.lkir_bytes,
-            "mode":args.mode,
-            "module":module,
-            "modules_loaded":direct.modules_loaded,
-            "schema":"lamb_kernel_olean_v1",
-            "check":checked
+    if args.check && args.out_lkir.is_none() && args.out_json.is_none() && args.emit_cert_v2.is_none() && args.emit_cert_v3.is_none() {
+        let direct = lamb_olean_fast::check_module_parallel_opts(
+            module,
+            &refs,
+            mode,
+            args.budget,
+            args.config,
+            args.jobs,
+            !args.no_hash,
+        )
+        .map_err(|e| error(args, "olean_error", &e.to_string(), ""))?;
+        let sha_opt = (!args.no_hash).then_some(direct.ir_sha256.as_str());
+        let sha_err = sha_opt.unwrap_or("");
+        let oc = direct.outcome;
+        let mut checked = report::fields(&oc, sha_opt);
+        checked["used_axioms"] = json!(direct.used_axioms);
+        checked["first_error_decl"] = json!(direct.first_error_decl);
+        let mut out = json!({
+            "decls_exported": direct.decls_exported,
+            "ir_sha256": sha_opt,
+            "lean_version": direct.lean_version,
+            "lkir_bytes": direct.lkir_bytes,
+            "mode": args.mode,
+            "module": module,
+            "modules_loaded": direct.modules_loaded,
+            "schema": "lamb_kernel_olean_v1",
+            "check": checked
         });
         if args.compat.is_lean4() {
             out["compat"] = json!("lean4");
         }
-        if let Some(path)=args.perf {
-            let mut perf=report::olean_perf(Some((&oc,direct.kernel_check_ns)),direct.mmap_export_ns,module,sha);
+        if let Some(path) = args.perf {
+            let mut perf = report::olean_perf(
+                Some((&oc, direct.kernel_check_ns)),
+                direct.mmap_export_ns,
+                module,
+                sha_err,
+            );
+            if args.no_hash {
+                perf["ir_sha256"] = serde_json::Value::Null;
+            }
             if args.compat.is_lean4() {
                 perf["compat"] = json!("lean4");
             }
-            write(args,"--perf-out",path,line(&perf).as_bytes(),sha)?;
+            write(args, "--perf-out", path, line(&perf).as_bytes(), sha_err)?;
         }
-        print!("{}",line(&out));
+        print!("{}", line(&out));
         return Ok(report::exit(&oc));
     }
     let start = Instant::now();
@@ -588,7 +668,23 @@ fn olean(args: &Args<'_>) -> Result<u8, u8> {
         let start = Instant::now();
         let oc = worker.check(&view, args);
         let ns = start.elapsed().as_nanos();
-        out["check"] = report::check(&view, &oc, &worker.ids, Some(sha));
+        let out_sha = (!args.no_hash).then_some(sha.as_str());
+        if let Some(cert_path) = args.emit_cert_v2 {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert_v2(&view, out_sha, args.compat.is_lean4());
+                write(args, "--emit-cert-v2", cert_path, cert_text.as_bytes(), sha)?;
+            }
+        }
+        if let Some(cert_path) = args.emit_cert_v3 {
+            if oc.accepted {
+                let (cert_text, _) = cert::emit_cert_v3(&view, out_sha, args.compat.is_lean4());
+                write(args, "--emit-cert-v3", cert_path, cert_text.as_bytes(), sha)?;
+            }
+        }
+        out["check"] = report::check(&view, &oc, &worker.ids, out_sha);
+        if args.no_hash {
+            out["ir_sha256"] = serde_json::Value::Null;
+        }
         Some((oc, ns))
     } else {
         None
@@ -686,7 +782,7 @@ fn run() -> u8 {
             return 0;
         }
         "--help" | "-h" | "help" => {
-            println!("lamb-kernel-v2 {}\n\n  lamb-kernel-v2 check FILE [--format auto|bin|json] [--jobs 1|4|8|12|16|auto] [--no-hash] [--cache-dir PATH] [--decl-cache-dir PATH] [--emit-cert PATH] [--compat v1|lean4]\n  lamb-kernel-v2 batch FILE... [--jobs 1|4|8|12|16|auto] [--no-hash] [--dedup] [--cache-dir PATH] [--decl-cache-dir PATH] [--compat v1|lean4] [--warmup N] [--repeat N]\n  lamb-kernel-v2 olean --module NAME [--search-path DIRS] [--check] [--jobs 1|4|8|12|16|auto] [--compat v1|lean4]\n  lamb-kernel-v2 serve (--socket PATH | --stdio) [--preload-module NAME]... [--sysroot DIR] [--search-path DIRS] [--decl-cache-dir PATH] [--compat v1|lean4] [--jobs N]\n  lamb-kernel-v2 selftest\n\nChecks take --arena-words N, --memo-pow2 K and --perf-out PATH. --no-hash skips ir_sha256 (emits null). The default is --jobs 1.", env!("CARGO_PKG_VERSION"));
+            println!("lamb-kernel-v2 {}\n\n  lamb-kernel-v2 check FILE [--format auto|bin|json] [--jobs 1|4|8|12|16|auto] [--no-hash] [--hash tree|linear] [--cache-dir PATH] [--decl-cache-dir PATH] [--emit-cert PATH] [--emit-cert-v2 PATH] [--emit-cert-v3 PATH] [--compat v1|lean4]\n  lamb-kernel-v2 batch FILE... [--jobs 1|4|8|12|16|auto] [--no-hash] [--hash tree|linear] [--dedup] [--cache-dir PATH] [--decl-cache-dir PATH] [--compat v1|lean4] [--warmup N] [--repeat N]\n  lamb-kernel-v2 olean --module NAME [--search-path DIRS] [--check] [--no-hash] [--emit-cert-v2 PATH] [--emit-cert-v3 PATH] [--jobs 1|4|8|12|16|auto] [--compat v1|lean4]\n  lamb-kernel-v2 serve (--socket PATH | --stdio) [--preload-module NAME]... [--sysroot DIR] [--search-path DIRS] [--decl-cache-dir PATH] [--hash tree|linear] [--compat v1|lean4] [--jobs N]\n  lamb-kernel-v2 selftest\n\nChecks take --arena-words N, --memo-pow2 K and --perf-out PATH. --no-hash skips ir_sha256 (emits null). The default is --jobs 1.", env!("CARGO_PKG_VERSION"));
             return 0;
         }
         "selftest" => {

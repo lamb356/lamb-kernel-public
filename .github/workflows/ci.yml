@@ -52,7 +52,10 @@ jobs:
         run: |
           python3 - <<'PY'
           import pathlib, re
-          for p in sorted(list(pathlib.Path("lean_v2/LambKernelV2").rglob("*.lean")) + [pathlib.Path("lean_v2/CertCheck.lean")]):
+          for p in sorted(
+              list(pathlib.Path("lean_v2/LambKernelV2").rglob("*.lean"))
+              + [pathlib.Path(f) for f in ("lean_v2/CertCheck.lean", "lean_v2/CertCheckV2.lean", "lean_v2/CertCheckV3.lean")]
+          ):
               text = p.read_text()
               # Strip Lean block comments and line comments before scanning.
               no_block = re.sub(r"/-.*?-/", "", text, flags=re.S)
@@ -65,9 +68,9 @@ jobs:
                   raise SystemExit(f"Disallowed token '{m.group(0)}' in {p}")
           print("lean_v2 firewall & hygiene OK")
           PY
-      - name: Build LambKernelV2, lamb_v2_ref, and lamb_cert_check
+      - name: Build LambKernelV2, lamb_v2_ref, and lamb_cert_check (v1/v2/v3)
         working-directory: lean_v2
-        run: lake build LambKernelV2 lamb_v2_ref lamb_cert_check
+        run: lake build LambKernelV2 lamb_v2_ref lamb_cert_check lamb_cert_check_v2 lamb_cert_check_v3
 
   scripts:
     runs-on: ubuntu-latest
